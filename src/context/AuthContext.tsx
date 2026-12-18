@@ -23,7 +23,7 @@ const DEV_PREVIEW_ADMIN_USER: AuthUser = {
   email: 'preview@localhost.local',
   roleId: 0,
   roleName: 'SUPER_ADMIN',
-  roleDisplayName: import.meta.env.DEV ? 'Super Admin (Dev Preview)' : 'Read-Only Sample Preview',
+  roleDisplayName: import.meta.env.DEV ? 'Super Admin (Preview)' : 'Read-Only Sample Preview',
   permissions: [
     'customers.view',
     'customers.manage',
@@ -49,6 +49,7 @@ const DEV_PREVIEW_ADMIN_USER: AuthUser = {
     'settings.manage',
   ],
   isActive: true,
+  mustChangePassword: false,
   lastLoginAt: null,
   createdAt: '',
 };

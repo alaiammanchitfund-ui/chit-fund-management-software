@@ -1,72 +1,90 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { db } from '../db/database';
+import { parseJsonValue, pgExecute, pgQuery, pgQueryOne, runPgTransaction, toJsonString } from '../db/postgres';
 import {
-  getActorUserId,
   hashPassword,
   recordAuditLog,
   requireAuth,
+  requireDeveloperAdmin,
   requirePermission,
   type AuthenticatedRequest,
 } from '../security/auth';
-import { clearDemoData, seedDemoData } from '../services/demoSeedService';
+import {
+  DemoResetGuardError,
+  executeDemoDataReset,
+  previewDemoDataReset,
+} from '../services/demoResetService';
 import type { PermissionKey } from '../../shared/types';
 
 export const adminRouter = Router();
 
 // --- Notifications ---
-adminRouter.get('/notifications', requireAuth, requirePermission('notifications.view'), (_req, res) => {
-  const notifications = db
-    .prepare('SELECT * FROM notifications ORDER BY is_read ASC, id DESC LIMIT 100')
-    .all();
-  const unreadCount = (
-    db.prepare('SELECT COUNT(*) as cnt FROM notifications WHERE is_read = 0').get() as { cnt: number }
-  ).cnt;
-  res.json({ notifications, unreadCount });
+adminRouter.get('/notifications', requireAuth, requirePermission('notifications.view'), async (_req, res) => {
+  const notifications = await pgQuery(
+    'SELECT * FROM notifications ORDER BY is_read ASC, id DESC LIMIT 100',
+  );
+  const unreadRow = await pgQueryOne<{ cnt: number }>(
+    'SELECT COUNT(*) as cnt FROM notifications WHERE is_read = FALSE',
+  );
+  res.json({ notifications, unreadCount: unreadRow?.cnt ?? 0 });
 });
 
 adminRouter.post(
   '/notifications/generate-reminders',
   requireAuth,
   requirePermission('notifications.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const today = new Date().toISOString().slice(0, 10);
-    const overdueFixed = db
-      .prepare(
+    const created = await runPgTransaction(async (client) => {
+      const overdueFixed = await pgQuery<{
+        id: number;
+        month_number: number;
+        due_date: string;
+        bal: number;
+        full_name: string;
+      }>(
         `SELECT fd.id, fd.month_number, fd.due_date, (fd.installment_paise - fd.amount_paid_paise) as bal, c.full_name
          FROM fixed_dues fd
          JOIN customers c ON c.id = fd.customer_id
-         WHERE fd.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE') AND fd.due_date <= ?
+         WHERE fd.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE') AND fd.due_date <= $1
          LIMIT 20`,
-      )
-      .all(today) as Array<{ id: number; month_number: number; due_date: string; bal: number; full_name: string }>;
+        [today],
+        client,
+      );
 
-    let created = 0;
-    for (const row of overdueFixed) {
-      const exists = db
-        .prepare(
-          `SELECT id FROM notifications WHERE related_entity_type = 'fixed_dues' AND related_entity_id = ? AND is_read = 0`,
-        )
-        .get(row.id);
-      if (!exists) {
-        db.prepare(
-          `INSERT INTO notifications (type, title, message, severity, related_entity_type, related_entity_id)
-           VALUES ('OVERDUE_ALERT', ?, ?, 'WARNING', 'fixed_dues', ?)`,
-        ).run(
-          `Overdue Fixed Chit Due — ${row.full_name}`,
-          `Month ${row.month_number} due on ${row.due_date} has ₹${(row.bal / 100).toLocaleString('en-IN')} pending.`,
-          row.id,
+      let count = 0;
+      for (const row of overdueFixed) {
+        const exists = await pgQueryOne<{ id: number }>(
+          `SELECT id FROM notifications WHERE related_entity_type = 'fixed_dues' AND related_entity_id = $1 AND is_read = FALSE`,
+          [row.id],
+          client,
         );
-        created += 1;
+        if (!exists) {
+          await pgExecute(
+            `INSERT INTO notifications (type, title, message, severity, related_entity_type, related_entity_id)
+             VALUES ('DUE_REMINDER', $1, $2, 'WARNING', 'fixed_dues', $3)`,
+            [
+              `Unpaid Fixed Chit Due — ${row.full_name}`,
+              `Month ${row.month_number} due on ${row.due_date} has ₹${(row.bal / 100).toLocaleString('en-IN')} pending.`,
+              row.id,
+            ],
+            client,
+          );
+          count += 1;
+        }
       }
-    }
 
-    recordAuditLog({
-      user: req.user,
-      action: 'NOTIFICATIONS_GENERATED',
-      entityType: 'notifications',
-      details: { createdCount: created },
-      ipAddress: req.ip,
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'NOTIFICATIONS_GENERATED',
+          entityType: 'notifications',
+          details: { createdCount: count },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+      return count;
     });
 
     res.json({ created });
@@ -77,9 +95,9 @@ adminRouter.patch(
   '/notifications/:id/read',
   requireAuth,
   requirePermission('notifications.view'),
-  (req, res) => {
+  async (req, res) => {
     const id = Number(req.params.id);
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(id);
+    await pgExecute('UPDATE notifications SET is_read = TRUE WHERE id = $1', [id]);
     res.json({ ok: true });
   },
 );
@@ -88,42 +106,41 @@ adminRouter.post(
   '/notifications/read-all',
   requireAuth,
   requirePermission('notifications.view'),
-  (_req, res) => {
-    db.prepare('UPDATE notifications SET is_read = 1 WHERE is_read = 0').run();
+  async (_req, res) => {
+    await pgExecute('UPDATE notifications SET is_read = TRUE WHERE is_read = FALSE');
     res.json({ ok: true });
   },
 );
 
 // --- User Management & Role Permissions ---
-adminRouter.get('/users', requireAuth, requirePermission('users.manage'), (_req, res) => {
-  const users = db
-    .prepare(
-      `SELECT u.id, u.username, u.full_name, u.email, u.role_id, u.is_active, u.last_login_at, u.created_at,
-              r.name as role_name, r.display_name as role_display_name
-       FROM users u
-       JOIN user_roles r ON r.id = u.role_id
-       ORDER BY u.id ASC`,
-    )
-    .all();
+adminRouter.get('/users', requireAuth, requirePermission('users.manage'), async (_req, res) => {
+  const users = await pgQuery(
+    `SELECT u.id, u.username, u.full_name, u.email, u.role_id, u.is_active, u.last_login_at, u.created_at,
+            r.name as role_name, r.display_name as role_display_name
+     FROM users u
+     JOIN user_roles r ON r.id = u.role_id
+     ORDER BY u.id ASC`,
+  );
 
-  const roles = db.prepare('SELECT * FROM user_roles ORDER BY id ASC').all() as Array<{
+  const roles = await pgQuery<{
     id: number;
     name: string;
     display_name: string;
     description: string;
-    permissions_json: string;
-  }>;
+    permissions_json: unknown;
+  }>('SELECT * FROM user_roles ORDER BY id ASC');
 
   res.json({
     users,
     roles: roles.map((r) => ({
       ...r,
-      permissions: JSON.parse(r.permissions_json) as PermissionKey[],
+      permissions_json: toJsonString(r.permissions_json, '[]'),
+      permissions: parseJsonValue<PermissionKey[]>(r.permissions_json, []),
     })),
   });
 });
 
-adminRouter.post('/users', requireAuth, requirePermission('users.manage'), (req: AuthenticatedRequest, res) => {
+adminRouter.post('/users', requireAuth, requirePermission('users.manage'), async (req: AuthenticatedRequest, res) => {
   const schema = z.object({
     fullName: z.string().min(2).max(150),
     username: z.string().min(3).max(60).regex(/^[a-zA-Z0-9_.-]+$/),
@@ -138,39 +155,63 @@ adminRouter.post('/users', requireAuth, requirePermission('users.manage'), (req:
   }
 
   const d = parsed.data;
-  const dup = db
-    .prepare('SELECT id FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?')
-    .get(d.username.toLowerCase(), d.email.toLowerCase());
+  const targetRole = await pgQueryOne<{ name: string }>('SELECT name FROM user_roles WHERE id = $1', [
+    d.roleId,
+  ]);
+  if (!targetRole) {
+    res.status(404).json({ error: 'Selected role not found.' });
+    return;
+  }
+  if (targetRole.name === 'developer_admin') {
+    res.status(403).json({
+      error: 'The developer_admin role is restricted exclusively to the authorized developer identity.',
+    });
+    return;
+  }
+
+  const dup = await pgQueryOne<{ id: number }>(
+    'SELECT id FROM users WHERE LOWER(username) = $1 OR LOWER(email) = $2',
+    [d.username.trim().toLowerCase(), d.email.trim().toLowerCase()],
+  );
   if (dup) {
     res.status(409).json({ error: 'Username or email is already registered.' });
     return;
   }
 
-  const result = db
-    .prepare(
-      `INSERT INTO users (username, full_name, email, password_hash, role_id, is_active)
-       VALUES (?, ?, ?, ?, ?, 1)`,
-    )
-    .run(d.username.trim().toLowerCase(), d.fullName.trim(), d.email.trim().toLowerCase(), hashPassword(d.password), d.roleId);
+  const created = await pgQueryOne<{ id: number }>(
+    `INSERT INTO users (username, full_name, email, password_hash, role_id, is_active)
+     VALUES ($1, $2, $3, $4, $5, TRUE)
+     RETURNING id`,
+    [
+      d.username.trim().toLowerCase(),
+      d.fullName.trim(),
+      d.email.trim().toLowerCase(),
+      hashPassword(d.password),
+      d.roleId,
+    ],
+  );
+  if (!created) {
+    res.status(500).json({ error: 'Failed to create user.' });
+    return;
+  }
 
-  const createdId = Number(result.lastInsertRowid);
-  recordAuditLog({
+  await recordAuditLog({
     user: req.user,
     action: 'ADMIN_USER_CREATED',
     entityType: 'users',
-    entityId: createdId,
-    details: { username: d.username.toLowerCase(), roleId: d.roleId },
+    entityId: created.id,
+    details: { username: d.username.trim().toLowerCase(), roleId: d.roleId },
     ipAddress: req.ip,
   });
 
-  res.status(201).json({ id: createdId });
+  res.status(201).json({ id: created.id });
 });
 
 adminRouter.patch(
   '/users/:id/status',
   requireAuth,
   requirePermission('users.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const id = Number(req.params.id);
     if (id === req.user!.id) {
       res.status(400).json({ error: 'You cannot deactivate your own active session account.' });
@@ -183,12 +224,12 @@ adminRouter.patch(
       return;
     }
 
-    db.prepare(`UPDATE users SET is_active = ?, updated_at = datetime('now') WHERE id = ?`).run(
-      parsed.data.isActive ? 1 : 0,
+    await pgExecute(`UPDATE users SET is_active = $1, updated_at = NOW() WHERE id = $2`, [
+      parsed.data.isActive,
       id,
-    );
+    ]);
 
-    recordAuditLog({
+    await recordAuditLog({
       user: req.user,
       action: 'ADMIN_USER_STATUS_CHANGED',
       entityType: 'users',
@@ -205,17 +246,18 @@ adminRouter.put(
   '/roles/:id/permissions',
   requireAuth,
   requirePermission('users.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const roleId = Number(req.params.id);
-    const role = db.prepare('SELECT id, name FROM user_roles WHERE id = ?').get(roleId) as
-      | { id: number; name: string }
-      | undefined;
+    const role = await pgQueryOne<{ id: number; name: string }>(
+      'SELECT id, name FROM user_roles WHERE id = $1',
+      [roleId],
+    );
     if (!role) {
       res.status(404).json({ error: 'Role not found' });
       return;
     }
-    if (role.name === 'SUPER_ADMIN') {
-      res.status(400).json({ error: 'Super Admin role retains full system access.' });
+    if (role.name === 'SUPER_ADMIN' || role.name === 'developer_admin') {
+      res.status(400).json({ error: `${role.name} role retains fixed system privileges.` });
       return;
     }
 
@@ -226,17 +268,32 @@ adminRouter.put(
       return;
     }
 
-    db.prepare(`UPDATE user_roles SET permissions_json = ?, updated_at = datetime('now') WHERE id = ?`).run(
-      JSON.stringify(parsed.data.permissions),
-      roleId,
+    if (parsed.data.permissions.includes('demo.reset')) {
+      res.status(403).json({
+        error: 'Forbidden: demo.reset permission cannot be granted via role permissions.',
+      });
+      return;
+    }
+    if (role.name === 'client_admin' && parsed.data.permissions.includes('users.manage')) {
+      res.status(403).json({
+        error: 'Forbidden: client_admin role cannot be granted administrator user-management privileges.',
+      });
+      return;
+    }
+
+    const sanitizedPermissions = parsed.data.permissions;
+
+    await pgExecute(
+      `UPDATE user_roles SET permissions_json = $1::jsonb, updated_at = NOW() WHERE id = $2`,
+      [JSON.stringify(sanitizedPermissions), roleId],
     );
 
-    recordAuditLog({
+    await recordAuditLog({
       user: req.user,
       action: 'ROLE_PERMISSIONS_UPDATED',
       entityType: 'user_roles',
       entityId: roleId,
-      details: { permissionsCount: parsed.data.permissions.length },
+      details: { permissionsCount: sanitizedPermissions.length },
       ipAddress: req.ip,
     });
 
@@ -245,35 +302,49 @@ adminRouter.put(
 );
 
 // --- Audit Logs ---
-adminRouter.get('/audit-logs', requireAuth, requirePermission('audit.view'), (req, res) => {
+adminRouter.get('/audit-logs', requireAuth, requirePermission('audit.view'), async (req, res) => {
   const action = String(req.query.action || '').trim();
   const limit = Math.min(200, Math.max(20, Number(req.query.limit || 100)));
 
   let where = 'WHERE 1=1';
   const params: (string | number)[] = [];
   if (action) {
-    where += ' AND action LIKE ?';
     params.push(`%${action}%`);
+    where += ` AND action ILIKE $${params.length}`;
   }
   params.push(limit);
 
-  const logs = db
-    .prepare(`SELECT * FROM audit_logs ${where} ORDER BY id DESC LIMIT ?`)
-    .all(...params);
-  res.json({ logs });
+  const logs = await pgQuery<{ details_json: unknown } & Record<string, unknown>>(
+    `SELECT * FROM audit_logs ${where} ORDER BY id DESC LIMIT $${params.length}`,
+    params,
+  );
+  res.json({
+    logs: logs.map((row) => ({
+      ...row,
+      details_json: toJsonString(row.details_json, '{}'),
+    })),
+  });
 });
 
 // --- Company & Financial Settings ---
-adminRouter.get('/settings', requireAuth, (_req, res) => {
-  const settings = db.prepare('SELECT * FROM company_settings LIMIT 1').get();
-  res.json({ settings });
+function normalizeSettingsRow(row: Record<string, unknown> | undefined) {
+  if (!row) return row;
+  return {
+    ...row,
+    client_confirmations_json: toJsonString(row.client_confirmations_json, '{}'),
+  };
+}
+
+adminRouter.get('/settings', requireAuth, async (_req, res) => {
+  const settings = await pgQueryOne<Record<string, unknown>>('SELECT * FROM company_settings LIMIT 1');
+  res.json({ settings: normalizeSettingsRow(settings) });
 });
 
 adminRouter.put(
   '/settings',
   requireAuth,
   requirePermission('settings.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
       companyName: z.string().min(2).max(180),
       companyLogoUrl: z.string().max(150000).optional().nullable(),
@@ -308,53 +379,74 @@ adminRouter.put(
     }
 
     const d = parsed.data;
-    db.prepare(
+    let mergedConfirmationsJson: string | null = null;
+    if (d.clientConfirmationsJson !== undefined) {
+      try {
+        const incoming = JSON.parse(d.clientConfirmationsJson) as Record<string, unknown>;
+        const existingRow = await pgQueryOne<{ client_confirmations_json: unknown }>(
+          'SELECT client_confirmations_json FROM company_settings LIMIT 1',
+        );
+        const existingParsed = parseJsonValue<Record<string, unknown>>(
+          existingRow?.client_confirmations_json,
+          {},
+        );
+        const merged: Record<string, unknown> = { ...incoming };
+        for (const [k, v] of Object.entries(existingParsed)) {
+          if (k.startsWith('__')) {
+            merged[k] = v;
+          }
+        }
+        mergedConfirmationsJson = JSON.stringify(merged);
+      } catch {
+        res.status(400).json({ error: 'clientConfirmationsJson must be valid JSON' });
+        return;
+      }
+    }
+
+    await pgExecute(
       `UPDATE company_settings
-       SET company_name = ?, company_logo_url = ?, address = ?, phone = ?, email = ?,
-           date_format = ?, receipt_prefix = ?, receipt_footer_note = ?,
-           default_member_count = ?, default_rounding_policy = ?, default_commission_bps = ?,
-           default_max_bid_bps = ?, enforce_unique_fixed_withdrawal_month = ?,
-           winner_receives_dividend = ?, allow_duplicate_bid_winners = ?,
-           allow_withdrawal_month_changes = ?, gst_enabled = ?, gst_rate_bps = ?,
-           late_fee_enabled = ?, late_fee_description = ?,
-           kyc_require_before_chit_enrollment = COALESCE(?, kyc_require_before_chit_enrollment),
-           kyc_require_before_payout = COALESCE(?, kyc_require_before_payout),
-           kyc_max_file_size_bytes = COALESCE(?, kyc_max_file_size_bytes),
-           client_confirmations_json = COALESCE(?, client_confirmations_json),
-           updated_at = datetime('now')
+       SET company_name = $1, company_logo_url = $2, address = $3, phone = $4, email = $5,
+           date_format = $6, receipt_prefix = $7, receipt_footer_note = $8,
+           default_member_count = $9, default_rounding_policy = $10, default_commission_bps = $11,
+           default_max_bid_bps = $12, enforce_unique_fixed_withdrawal_month = $13,
+           winner_receives_dividend = $14, allow_duplicate_bid_winners = $15,
+           allow_withdrawal_month_changes = $16, gst_enabled = $17, gst_rate_bps = $18,
+           late_fee_enabled = $19, late_fee_description = $20,
+           kyc_require_before_chit_enrollment = COALESCE($21::boolean, kyc_require_before_chit_enrollment),
+           kyc_require_before_payout = COALESCE($22::boolean, kyc_require_before_payout),
+           kyc_max_file_size_bytes = COALESCE($23::bigint, kyc_max_file_size_bytes),
+           client_confirmations_json = COALESCE($24::jsonb, client_confirmations_json),
+           updated_at = NOW()
        WHERE id = (SELECT id FROM company_settings LIMIT 1)`,
-    ).run(
-      d.companyName.trim(),
-      d.companyLogoUrl || null,
-      d.address.trim(),
-      d.phone.trim(),
-      d.email.trim(),
-      d.dateFormat,
-      d.receiptPrefix.trim().toUpperCase(),
-      d.receiptFooterNote.trim(),
-      d.defaultMemberCount,
-      d.defaultRoundingPolicy,
-      d.defaultCommissionBps,
-      d.defaultMaxBidBps,
-      d.enforceUniqueFixedWithdrawalMonth ? 1 : 0,
-      d.winnerReceivesDividend ? 1 : 0,
-      d.allowDuplicateBidWinners ? 1 : 0,
-      d.allowWithdrawalMonthChanges ? 1 : 0,
-      d.gstEnabled ? 1 : 0,
-      d.gstRateBps,
-      d.lateFeeEnabled ? 1 : 0,
-      d.lateFeeDescription.trim(),
-      d.kycRequireBeforeChitEnrollment !== undefined
-        ? d.kycRequireBeforeChitEnrollment
-          ? 1
-          : 0
-        : null,
-      d.kycRequireBeforePayout !== undefined ? (d.kycRequireBeforePayout ? 1 : 0) : null,
-      d.kycMaxFileSizeBytes ?? null,
-      d.clientConfirmationsJson ?? null,
+      [
+        d.companyName.trim(),
+        d.companyLogoUrl || null,
+        d.address.trim(),
+        d.phone.trim(),
+        d.email.trim(),
+        d.dateFormat,
+        d.receiptPrefix.trim().toUpperCase(),
+        d.receiptFooterNote.trim(),
+        d.defaultMemberCount,
+        d.defaultRoundingPolicy,
+        d.defaultCommissionBps,
+        d.defaultMaxBidBps,
+        d.enforceUniqueFixedWithdrawalMonth,
+        d.winnerReceivesDividend,
+        d.allowDuplicateBidWinners,
+        d.allowWithdrawalMonthChanges,
+        d.gstEnabled,
+        d.gstRateBps,
+        d.lateFeeEnabled,
+        d.lateFeeDescription.trim(),
+        d.kycRequireBeforeChitEnrollment ?? null,
+        d.kycRequireBeforePayout ?? null,
+        d.kycMaxFileSizeBytes ?? null,
+        mergedConfirmationsJson,
+      ],
     );
 
-    recordAuditLog({
+    await recordAuditLog({
       user: req.user,
       action: 'SETTINGS_UPDATED',
       entityType: 'company_settings',
@@ -362,41 +454,70 @@ adminRouter.put(
       ipAddress: req.ip,
     });
 
-    const settings = db.prepare('SELECT * FROM company_settings LIMIT 1').get();
-    res.json({ settings });
+    const settings = await pgQueryOne<Record<string, unknown>>('SELECT * FROM company_settings LIMIT 1');
+    res.json({ settings: normalizeSettingsRow(settings) });
   },
 );
 
-// --- Demo Data Endpoints (Explicitly labeled demo records only) ---
-adminRouter.post(
-  '/demo-data/seed',
+// --- Developer-Only Isolated Demo Dataset Reset ---
+adminRouter.get(
+  '/demo-reset/preview',
   requireAuth,
-  requirePermission('settings.manage'),
-  (req: AuthenticatedRequest, res) => {
-    const result = seedDemoData(getActorUserId(req.user));
-    recordAuditLog({
-      user: req.user,
-      action: 'DEMO_DATA_SEEDED',
-      entityType: 'system',
-      details: result,
-      ipAddress: req.ip,
-    });
-    res.json(result);
+  requireDeveloperAdmin,
+  requirePermission('demo.reset'),
+  async (req: AuthenticatedRequest, res) => {
+    try {
+      const preview = await previewDemoDataReset(req.user);
+      res.json(preview);
+    } catch (err) {
+      if (err instanceof DemoResetGuardError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect demonstration data counts.',
+      });
+    }
   },
 );
 
 adminRouter.post(
-  '/demo-data/clear',
+  '/demo-reset/execute',
   requireAuth,
-  requirePermission('settings.manage'),
-  (req: AuthenticatedRequest, res) => {
-    const result = clearDemoData();
-    recordAuditLog({
-      user: req.user,
-      action: 'DEMO_DATA_CLEARED',
-      entityType: 'system',
-      ipAddress: req.ip,
+  requireDeveloperAdmin,
+  requirePermission('demo.reset'),
+  async (req: AuthenticatedRequest, res) => {
+    const schema = z.object({
+      confirmationPhrase: z.string().min(1),
     });
-    res.json(result);
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Confirmation phrase is required.' });
+      return;
+    }
+
+    try {
+      const result = await executeDemoDataReset({
+        user: req.user,
+        confirmationPhrase: parsed.data.confirmationPhrase,
+        ipAddress: req.ip,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof DemoResetGuardError) {
+        await recordAuditLog({
+          user: req.user,
+          action: 'DEMO_DATA_BULK_RESET_REFUSED',
+          entityType: 'demo_dataset',
+          details: { reason: err.message, statusCode: err.statusCode },
+          ipAddress: req.ip,
+        }).catch(() => {});
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Bulk demonstration data deletion failed.',
+      });
+    }
   },
 );

@@ -1,6 +1,13 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { db } from '../db/database';
+import {
+  nextPgSequenceId,
+  pgExecute,
+  pgQuery,
+  pgQueryOne,
+  runPgTransaction,
+  toJsonString,
+} from '../db/postgres';
 import {
   recordAuditLog,
   requireAuth,
@@ -8,21 +15,41 @@ import {
   type AuthenticatedRequest,
 } from '../security/auth';
 import { getCustomerKycSummary } from '../services/kycService';
+import { findCustomersByMobile } from '../services/customerEnrollmentService';
 import { maskAadhaarNumber, maskPanNumber } from '../../shared/kycEngine';
 
 export const customerRouter = Router();
 
 const customerSchema = z.object({
-  fullName: z.string().min(2).max(160),
+  fullName: z.string().trim().min(2, 'Full name is required (min 2 characters)').max(160),
+  fatherHusbandName: z.string().trim().max(160).optional().or(z.literal('')).nullable(),
+  gender: z.string().trim().max(30).optional().or(z.literal('')).nullable(),
   mobile: z
     .string()
     .trim()
     .regex(/^[0-9+\-\s]{10,15}$/, 'Enter a valid 10-15 digit mobile number'),
-  email: z.string().email().optional().or(z.literal('')).nullable(),
-  address: z.string().min(3).max(400),
+  alternateMobile: z
+    .string()
+    .trim()
+    .regex(/^[0-9+\-\s]{10,15}$/, 'Enter a valid 10-15 digit alternate mobile number')
+    .optional()
+    .or(z.literal(''))
+    .nullable(),
+  email: z.string().trim().email('Enter a valid email address').optional().or(z.literal('')).nullable(),
+  address: z.string().trim().min(3, 'Residential address is required').max(400),
+  city: z.string().trim().max(100).optional().or(z.literal('')).nullable(),
+  district: z.string().trim().max(100).optional().or(z.literal('')).nullable(),
+  state: z.string().trim().max(100).optional().or(z.literal('')).nullable(),
+  pinCode: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'PIN code must be exactly 6 digits')
+    .optional()
+    .or(z.literal(''))
+    .nullable(),
   dateOfBirth: z.string().optional().or(z.literal('')).nullable(),
   governmentIdRef: z.string().max(120).optional().or(z.literal('')).nullable(),
-  registrationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  registrationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Registration date must be YYYY-MM-DD'),
   status: z.enum(['ACTIVE', 'INACTIVE', 'CLOSED', 'BLACKLISTED']).default('ACTIVE'),
   notes: z.string().max(1000).optional().or(z.literal('')).nullable(),
   kycIdentityMode: z.enum(['AADHAAR_AND_PAN', 'ALTERNATIVE_ID_AND_PAN']).optional(),
@@ -43,234 +70,632 @@ function sanitizeGovIdRef(val: string | null | undefined): string | null {
   return trimmed;
 }
 
-function nextCustomerCode(): string {
-  const row = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM customers').get() as {
-    maxId: number;
-  };
-  return `CUS-${String(row.maxId + 1).padStart(4, '0')}`;
-}
-
 function normalizeMobile(mobile: string): string {
   return mobile.replace(/[\s-]/g, '');
 }
 
-customerRouter.get('/', requireAuth, requirePermission('customers.view'), (req, res) => {
+function cleanOptionalText(val: string | null | undefined): string | null {
+  if (!val) return null;
+  const t = val.trim();
+  return t.length > 0 ? t : null;
+}
+
+function computeGroupPaymentStatus(
+  overdueCount: number,
+  outstandingPaise: number,
+  totalInstallments: number,
+): 'UNPAID' | 'PAID' | 'PENDING' {
+  if (overdueCount > 0) return 'UNPAID';
+  if (totalInstallments > 0 && outstandingPaise <= 0) return 'PAID';
+  return 'PENDING';
+}
+
+export async function loadCustomerProfilePayload(id: number) {
+  const customer = await pgQueryOne<Record<string, unknown>>(
+    'SELECT * FROM customers WHERE id = $1',
+    [id],
+  );
+  if (!customer) return null;
+
+  const fixedRows = await pgQuery<
+    Record<string, unknown> & {
+      overdue_installments: number;
+      outstanding_paise: number;
+      total_installments: number;
+    }
+  >(
+    `SELECT fc.*, fg.id as group_id, fg.group_name, fg.group_code, fg.status as group_status,
+            fg.start_date as group_start_date, fs.name as series_name, fs.chit_value_paise, fs.duration_months,
+            fc.registration_date as joined_date,
+            COALESCE((SELECT SUM(fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as total_paid_paise,
+            COALESCE((SELECT SUM(fd.installment_paise - fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id AND fd.status IN ('PENDING','PARTIALLY_PAID','OVERDUE')), 0) as outstanding_paise,
+            COALESCE((SELECT MIN(fd.installment_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as min_installment_paise,
+            COALESCE((SELECT MAX(fd.installment_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as max_installment_paise,
+            COALESCE((SELECT COUNT(*) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as total_installments,
+            COALESCE((SELECT COUNT(*) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id AND fd.status = 'PAID'), 0) as paid_installments,
+            COALESCE((SELECT COUNT(*) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id AND fd.status IN ('PENDING','PARTIALLY_PAID','OVERDUE')), 0) as pending_installments,
+            COALESCE((SELECT COUNT(*) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id AND fd.status = 'OVERDUE'), 0) as overdue_installments
+     FROM fixed_customers fc
+     JOIN fixed_groups fg ON fg.id = fc.group_id
+     JOIN fixed_series fs ON fs.series_code = fc.series_code
+     WHERE fc.customer_id = $1
+     ORDER BY fc.id DESC`,
+    [id],
+  );
+
+  const fixedMemberships = fixedRows.map((row) => ({
+    ...row,
+    chit_category: 'FIXED' as const,
+    current_payment_status: computeGroupPaymentStatus(
+      Number(row.overdue_installments || 0),
+      Number(row.outstanding_paise || 0),
+      Number(row.total_installments || 0),
+    ),
+  }));
+
+  const bidRows = await pgQuery<
+    Record<string, unknown> & {
+      overdue_installments: number;
+      outstanding_paise: number;
+      total_installments: number;
+    }
+  >(
+    `SELECT bm.*, bg.id as group_id, bg.group_name, bg.group_code, bg.status as group_status,
+            bg.start_date as group_start_date, bg.member_count,
+            bs.name as scheme_name, bs.scheme_code, bs.chit_value_paise, bs.duration_months,
+            bs.base_installment_paise, bs.bid_method,
+            COALESCE((SELECT SUM(md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id), 0) as total_paid_paise,
+            COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise), 0) as outstanding_paise,
+            COALESCE((SELECT md.installment_paise FROM member_dues md WHERE md.bid_member_id = bm.id ORDER BY md.month_number DESC LIMIT 1), bs.base_installment_paise) as latest_installment_paise,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_member_id = bm.id), 0) as total_installments,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status = 'PAID'), 0) as paid_installments,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise), 0) as pending_installments,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status = 'OVERDUE'), 0) as overdue_installments
+     FROM bid_members bm
+     JOIN bid_group bg ON bg.id = bm.bid_group_id
+     JOIN bid_scheme bs ON bs.id = bg.scheme_id
+     WHERE bm.customer_id = $1
+     ORDER BY bm.id DESC`,
+    [id],
+  );
+
+  const bidMemberships = bidRows.map((row) => ({
+    ...row,
+    chit_category: 'BID' as const,
+    current_payment_status: computeGroupPaymentStatus(
+      Number(row.overdue_installments || 0),
+      Number(row.outstanding_paise || 0),
+      Number(row.total_installments || 0),
+    ),
+  }));
+
+  const payments = await pgQuery<{
+    id: number;
+    amount_paise: number;
+    payment_status: string;
+  } & Record<string, unknown>>(
+    `SELECT p.*, u.full_name as recorded_by_name,
+            r.receipt_number,
+            COALESCE(fg.id, bg.id) as group_id,
+            COALESCE(fg.group_name, bg.group_name) as group_name,
+            COALESCE(fg.group_code, bg.group_code) as group_code,
+            COALESCE(fd.installment_paise, md.installment_paise, p.amount_paise) as amount_due_paise,
+            COALESCE(fd.due_date, md.due_date) as due_date
+     FROM payments p
+     LEFT JOIN users u ON u.id = p.recorded_by
+     LEFT JOIN receipts r ON r.payment_id = p.id
+     LEFT JOIN fixed_customers fc ON fc.id = p.fixed_customer_id
+     LEFT JOIN fixed_groups fg ON fg.id = fc.group_id
+     LEFT JOIN bid_members bm ON bm.id = p.bid_member_id
+     LEFT JOIN bid_group bg ON bg.id = bm.bid_group_id
+     LEFT JOIN fixed_dues fd ON fd.id = p.fixed_due_id
+     LEFT JOIN member_dues md ON md.id = p.member_due_id
+     WHERE p.customer_id = $1
+     ORDER BY p.payment_date DESC, p.id DESC`,
+    [id],
+  );
+
+  const outstandingDues = await pgQuery<{
+    balance_paise: number;
+    status: string;
+  } & Record<string, unknown>>(
+    `SELECT 'FIXED' as chit_category, fd.id as due_id, fd.fixed_customer_id as membership_id,
+            fg.id as group_id, fg.group_name, fg.group_code, fd.month_number, fd.due_date,
+            fd.installment_paise, fd.amount_paid_paise,
+            (fd.installment_paise - fd.amount_paid_paise) as balance_paise, fd.status
+     FROM fixed_dues fd
+     JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
+     JOIN fixed_groups fg ON fg.id = fc.group_id
+     WHERE fd.customer_id = $1 AND fd.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE')
+     UNION ALL
+     SELECT 'BID' as chit_category, md.id as due_id, md.bid_member_id as membership_id,
+            bg.id as group_id, bg.group_name, bg.group_code, md.month_number, md.due_date,
+            md.installment_paise, md.amount_paid_paise,
+            (md.installment_paise - md.amount_paid_paise) as balance_paise, md.status
+     FROM member_dues md
+     JOIN bid_group bg ON bg.id = md.bid_group_id
+     WHERE md.customer_id = $1 AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise
+     ORDER BY due_date ASC`,
+    [id],
+  );
+
+  const installmentSchedule = await pgQuery<{ status: string } & Record<string, unknown>>(
+    `SELECT 'FIXED' as chit_category, fd.id as due_id, fd.fixed_customer_id as membership_id,
+            fg.id as group_id, fg.group_name, fg.group_code, fd.month_number, fd.due_date,
+            fd.installment_paise, fd.amount_paid_paise,
+            (fd.installment_paise - fd.amount_paid_paise) as balance_paise, fd.status
+     FROM fixed_dues fd
+     JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
+     JOIN fixed_groups fg ON fg.id = fc.group_id
+     WHERE fd.customer_id = $1
+     UNION ALL
+     SELECT 'BID' as chit_category, md.id as due_id, md.bid_member_id as membership_id,
+            bg.id as group_id, bg.group_name, bg.group_code, md.month_number, md.due_date,
+            md.installment_paise, md.amount_paid_paise,
+            (md.installment_paise - md.amount_paid_paise) as balance_paise, md.status
+     FROM member_dues md
+     JOIN bid_group bg ON bg.id = md.bid_group_id
+     WHERE md.customer_id = $1
+     ORDER BY due_date DESC, month_number DESC`,
+    [id],
+  );
+
+  const receipts = (
+    await pgQuery<Record<string, unknown>>(
+      `SELECT r.*, p.payment_code, p.payment_status
+       FROM receipts r
+       JOIN payments p ON p.id = r.payment_id
+       WHERE r.customer_id = $1
+       ORDER BY r.id DESC`,
+      [id],
+    )
+  ).map((row) => ({
+    ...row,
+    snapshot_json: toJsonString(row.snapshot_json, '{}'),
+  }));
+
+  const payouts = await pgQuery(
+    `SELECT * FROM payouts WHERE customer_id = $1 ORDER BY payout_date DESC, id DESC`,
+    [id],
+  );
+
+  const activityLogs = (
+    await pgQuery<Record<string, unknown>>(
+      `SELECT * FROM audit_logs
+       WHERE (entity_type = 'customers' AND entity_id = $1)
+          OR (details_json->>'customerId') = $1
+       ORDER BY id DESC
+       LIMIT 50`,
+      [String(id)],
+    )
+  ).map((row) => ({
+    ...row,
+    details_json: toJsonString(row.details_json, '{}'),
+  }));
+
+  const kycSummary = await Promise.resolve(getCustomerKycSummary(id));
+  const billing = await pgQueryOne<{ address: string; phone: string }>(
+    'SELECT address, phone FROM company_settings LIMIT 1',
+  );
+
+  const totalPaidPaise = payments
+    .filter((p) => p.payment_status === 'COMPLETED')
+    .reduce((sum, p) => sum + Number(p.amount_paise || 0), 0);
+  const totalPendingPaise = outstandingDues.reduce((sum, d) => sum + Number(d.balance_paise || 0), 0);
+  const paidInstallmentsCount = installmentSchedule.filter((d) => d.status === 'PAID').length;
+  const pendingInstallmentsCount = outstandingDues.length;
+  const overdueInstallmentsCount = outstandingDues.filter((d) => d.status === 'OVERDUE').length;
+
+  return {
+    customer,
+    billing,
+    fixedMemberships,
+    bidMemberships,
+    payments,
+    outstandingDues,
+    installmentSchedule,
+    receipts,
+    payouts,
+    activityLogs,
+    kycSummary,
+    financialSummary: {
+      totalPaidPaise,
+      totalPendingPaise,
+      paidInstallmentsCount,
+      pendingInstallmentsCount,
+      overdueInstallmentsCount,
+    },
+  };
+}
+
+customerRouter.get('/', requireAuth, requirePermission('customers.view'), async (req, res) => {
   const search = String(req.query.search || '').trim().toLowerCase();
   const status = String(req.query.status || '').trim().toUpperCase();
   const kycStatus = String(req.query.kycStatus || '').trim().toUpperCase();
+  const fixedChit = String(req.query.fixedChit || '').trim().toUpperCase();
+  const bidChit = String(req.query.bidChit || '').trim().toUpperCase();
+  const chitGroup = String(req.query.chitGroup || '').trim().toUpperCase();
 
   let where = 'WHERE 1=1';
   const params: (string | number)[] = [];
 
   if (search) {
-    where += ` AND (LOWER(c.full_name) LIKE ? OR LOWER(c.customer_code) LIKE ? OR LOWER(c.mobile) LIKE ? OR LOWER(COALESCE(c.email, '')) LIKE ?)`;
-    const pattern = `%${search}%`;
-    params.push(pattern, pattern, pattern, pattern);
+    params.push(`%${search}%`);
+    const pIdx = params.length;
+    where += ` AND (LOWER(c.full_name) LIKE $${pIdx} OR LOWER(c.customer_code) LIKE $${pIdx} OR LOWER(c.mobile) LIKE $${pIdx} OR LOWER(COALESCE(c.alternate_mobile, '')) LIKE $${pIdx} OR LOWER(COALESCE(c.email, '')) LIKE $${pIdx})`;
   }
   if (status && status !== 'ALL') {
-    where += ` AND c.status = ?`;
     params.push(status);
+    where += ` AND c.status = $${params.length}`;
   }
   if (kycStatus && kycStatus !== 'ALL') {
-    where += ` AND c.kyc_status = ?`;
-    params.push(kycStatus);
+    if (kycStatus === 'PENDING_VERIFICATION') {
+      where += ` AND c.kyc_status IN ('PENDING_VERIFICATION', 'UNDER_REVIEW', 'INCOMPLETE')`;
+    } else {
+      params.push(kycStatus);
+      where += ` AND c.kyc_status = $${params.length}`;
+    }
+  }
+  if (fixedChit === 'YES') {
+    where += ` AND EXISTS (SELECT 1 FROM fixed_customers fc WHERE fc.customer_id = c.id AND fc.membership_status != 'CANCELLED')`;
+  } else if (fixedChit === 'NO') {
+    where += ` AND NOT EXISTS (SELECT 1 FROM fixed_customers fc WHERE fc.customer_id = c.id AND fc.membership_status != 'CANCELLED')`;
+  }
+  if (bidChit === 'YES') {
+    where += ` AND EXISTS (SELECT 1 FROM bid_members bm WHERE bm.customer_id = c.id AND bm.status != 'REMOVED')`;
+  } else if (bidChit === 'NO') {
+    where += ` AND NOT EXISTS (SELECT 1 FROM bid_members bm WHERE bm.customer_id = c.id AND bm.status != 'REMOVED')`;
+  }
+  if (chitGroup && chitGroup !== 'ALL') {
+    if (chitGroup.startsWith('FIXED:')) {
+      const gid = Number(chitGroup.slice(6));
+      if (Number.isFinite(gid) && gid > 0) {
+        params.push(gid);
+        where += ` AND EXISTS (SELECT 1 FROM fixed_customers fc WHERE fc.customer_id = c.id AND fc.group_id = $${params.length} AND fc.membership_status != 'CANCELLED')`;
+      }
+    } else if (chitGroup.startsWith('BID:')) {
+      const gid = Number(chitGroup.slice(4));
+      if (Number.isFinite(gid) && gid > 0) {
+        params.push(gid);
+        where += ` AND EXISTS (SELECT 1 FROM bid_members bm WHERE bm.customer_id = c.id AND bm.bid_group_id = $${params.length} AND bm.status != 'REMOVED')`;
+      }
+    }
   }
 
-  const rows = db
-    .prepare(
-      `SELECT c.*,
-              (SELECT COUNT(*) FROM fixed_customers fc WHERE fc.customer_id = c.id AND fc.membership_status = 'ACTIVE') +
-              (SELECT COUNT(*) FROM bid_members bm WHERE bm.customer_id = c.id AND bm.status = 'ACTIVE') as active_memberships,
-              COALESCE((SELECT SUM(p.amount_paise) FROM payments p WHERE p.customer_id = c.id AND p.payment_status = 'COMPLETED'), 0) as total_paid_paise,
-              COALESCE((SELECT SUM(fd.installment_paise - fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.customer_id = c.id AND fd.status IN ('PENDING','PARTIALLY_PAID','OVERDUE')), 0) +
-              COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.customer_id = c.id AND md.status IN ('PENDING','PARTIALLY_PAID','OVERDUE')), 0) as outstanding_paise
-       FROM customers c
-       ${where}
-       ORDER BY c.id DESC`,
-    )
-    .all(...params);
+  const rows = await pgQuery<{ id: number } & Record<string, unknown>>(
+    `SELECT c.id, c.customer_code, c.full_name, c.mobile, c.alternate_mobile, c.email,
+            c.registration_date, c.status, c.kyc_status, c.aadhaar_kyc_status, c.pan_kyc_status,
+            c.is_demo, c.created_at, c.updated_at,
+            (SELECT COUNT(*) FROM fixed_customers fc WHERE fc.customer_id = c.id AND fc.membership_status = 'ACTIVE') +
+            (SELECT COUNT(*) FROM bid_members bm WHERE bm.customer_id = c.id AND bm.status = 'ACTIVE') as active_memberships,
+            COALESCE((SELECT SUM(p.amount_paise) FROM payments p WHERE p.customer_id = c.id AND p.payment_status = 'COMPLETED'), 0) as total_paid_paise,
+            COALESCE((SELECT SUM(fd.installment_paise - fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.customer_id = c.id AND fd.status IN ('PENDING','PARTIALLY_PAID','OVERDUE')), 0) +
+            COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.customer_id = c.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise), 0) as outstanding_paise
+     FROM customers c
+     ${where}
+     ORDER BY c.id DESC`,
+    params,
+  );
 
-  res.json({ customers: rows });
+  const groupMap = new Map<
+    number,
+    Array<{
+      chitCategory: 'FIXED' | 'BID';
+      groupId: number;
+      groupCode: string;
+      groupName: string;
+      membershipStatus: string;
+      groupStatus: string;
+    }>
+  >();
+
+  if (rows.length > 0) {
+    const fixedAssocs = await pgQuery<{
+      customer_id: number;
+      group_id: number;
+      group_code: string;
+      group_name: string;
+      membership_status: string;
+      group_status: string;
+    }>(
+      `SELECT fc.customer_id, fg.id as group_id, fg.group_code, fg.group_name,
+              fc.membership_status, fg.status as group_status
+       FROM fixed_customers fc
+       JOIN fixed_groups fg ON fg.id = fc.group_id
+       WHERE fc.membership_status != 'CANCELLED'
+       ORDER BY fc.id DESC`,
+    );
+
+    for (const a of fixedAssocs) {
+      const list = groupMap.get(a.customer_id) || [];
+      list.push({
+        chitCategory: 'FIXED',
+        groupId: a.group_id,
+        groupCode: a.group_code,
+        groupName: a.group_name,
+        membershipStatus: a.membership_status,
+        groupStatus: a.group_status,
+      });
+      groupMap.set(a.customer_id, list);
+    }
+
+    const bidAssocs = await pgQuery<{
+      customer_id: number;
+      group_id: number;
+      group_code: string;
+      group_name: string;
+      membership_status: string;
+      group_status: string;
+    }>(
+      `SELECT bm.customer_id, bg.id as group_id, bg.group_code, bg.group_name,
+              bm.status as membership_status, bg.status as group_status
+       FROM bid_members bm
+       JOIN bid_group bg ON bg.id = bm.bid_group_id
+       WHERE bm.status != 'REMOVED'
+       ORDER BY bm.id DESC`,
+    );
+
+    for (const a of bidAssocs) {
+      const list = groupMap.get(a.customer_id) || [];
+      list.push({
+        chitCategory: 'BID',
+        groupId: a.group_id,
+        groupCode: a.group_code,
+        groupName: a.group_name,
+        membershipStatus: a.membership_status,
+        groupStatus: a.group_status,
+      });
+      groupMap.set(a.customer_id, list);
+    }
+  }
+
+  const customers = rows.map((r) => ({
+    ...r,
+    associated_groups: groupMap.get(r.id) || [],
+  }));
+
+  const fixedGroups = await pgQuery(
+    'SELECT id, group_code, group_name, series_code, status FROM fixed_groups ORDER BY id DESC',
+  );
+  const bidGroups = await pgQuery(
+    'SELECT id, group_code, group_name, status FROM bid_group ORDER BY id DESC',
+  );
+
+  res.json({
+    customers,
+    filterOptions: { fixedGroups, bidGroups },
+  });
 });
 
 customerRouter.post(
   '/',
   requireAuth,
   requirePermission('customers.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const parsed = customerSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid customer data', issues: parsed.error.issues });
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid customer data',
+        issues: parsed.error.issues,
+      });
       return;
     }
 
     const d = parsed.data;
     const mobile = normalizeMobile(d.mobile);
+    const alternateMobile = d.alternateMobile ? normalizeMobile(d.alternateMobile) : null;
 
-    const dupMobile = db.prepare('SELECT id, full_name FROM customers WHERE mobile = ?').get(mobile) as
-      | { id: number; full_name: string }
-      | undefined;
-    if (dupMobile) {
+    if (alternateMobile && alternateMobile === mobile) {
+      res
+        .status(400)
+        .json({ error: 'Alternate mobile number must be different from primary mobile number.' });
+      return;
+    }
+
+    const result = await runPgTransaction(async (client) => {
+      const dupMobile = await pgQueryOne<{ id: number; full_name: string }>(
+        'SELECT id, full_name FROM customers WHERE mobile = $1',
+        [mobile],
+        client,
+      );
+      if (dupMobile) {
+        return { duplicate: dupMobile as { id: number; full_name: string } };
+      }
+
+      const createdId = await nextPgSequenceId('customers', 'id', client);
+      const customerCode = `CUS-${String(createdId).padStart(4, '0')}`;
+      const safeGovRef = sanitizeGovIdRef(d.governmentIdRef);
+      const consentGiven = Boolean(d.kycConsentGiven);
+
+      const created = await pgQueryOne(
+        `INSERT INTO customers (
+          id, customer_code, full_name, father_husband_name, gender, mobile, alternate_mobile,
+          email, address, city, district, state, pin_code, date_of_birth,
+          government_id_ref, registration_date, status, notes,
+          kyc_status, kyc_identity_mode, kyc_alternative_id_type, kyc_consent_given, kyc_consent_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, 'NOT_SUBMITTED', $19, $20, $21, CASE WHEN $21 THEN NOW() ELSE NULL END)
+        RETURNING *`,
+        [
+          createdId,
+          customerCode,
+          d.fullName.trim(),
+          cleanOptionalText(d.fatherHusbandName),
+          cleanOptionalText(d.gender),
+          mobile,
+          alternateMobile,
+          d.email ? d.email.trim().toLowerCase() : null,
+          d.address.trim(),
+          cleanOptionalText(d.city),
+          cleanOptionalText(d.district),
+          cleanOptionalText(d.state),
+          cleanOptionalText(d.pinCode),
+          d.dateOfBirth || null,
+          safeGovRef,
+          d.registrationDate,
+          d.status,
+          cleanOptionalText(d.notes),
+          d.kycIdentityMode || 'AADHAAR_AND_PAN',
+          d.kycIdentityMode === 'ALTERNATIVE_ID_AND_PAN' ? d.kycAlternativeIdType || 'PASSPORT' : null,
+          consentGiven,
+        ],
+        client,
+      );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'CUSTOMER_CREATED',
+          entityType: 'customers',
+          entityId: createdId,
+          details: { customerCode, fullName: d.fullName.trim(), mobile },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { created };
+    });
+
+    if ('duplicate' in result && result.duplicate) {
       res.status(409).json({
-        error: `A customer with mobile number ${mobile} already exists (${dupMobile.full_name}).`,
+        error: `A customer with mobile number ${mobile} already exists (${result.duplicate.full_name}).`,
       });
       return;
     }
 
-    const customerCode = nextCustomerCode();
-    const safeGovRef = sanitizeGovIdRef(d.governmentIdRef);
-    const result = db
-      .prepare(
-        `INSERT INTO customers (
-          customer_code, full_name, mobile, email, address, date_of_birth,
-          government_id_ref, registration_date, status, notes,
-          kyc_status, kyc_identity_mode, kyc_alternative_id_type, kyc_consent_given, kyc_consent_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'NOT_SUBMITTED', ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END)`,
-      )
-      .run(
-        customerCode,
-        d.fullName.trim(),
-        mobile,
-        d.email ? d.email.trim().toLowerCase() : null,
-        d.address.trim(),
-        d.dateOfBirth || null,
-        safeGovRef,
-        d.registrationDate,
-        d.status,
-        d.notes ? d.notes.trim() : null,
-        d.kycIdentityMode || 'AADHAAR_AND_PAN',
-        d.kycIdentityMode === 'ALTERNATIVE_ID_AND_PAN' ? d.kycAlternativeIdType || 'PASSPORT' : null,
-        d.kycConsentGiven ? 1 : 0,
-        d.kycConsentGiven ? 1 : 0,
-      );
-
-    const createdId = Number(result.lastInsertRowid);
-    const created = db.prepare('SELECT * FROM customers WHERE id = ?').get(createdId);
-
-    recordAuditLog({
-      user: req.user,
-      action: 'CUSTOMER_CREATED',
-      entityType: 'customers',
-      entityId: createdId,
-      details: { customerCode, fullName: d.fullName.trim(), mobile },
-      ipAddress: req.ip,
-    });
-
-    res.status(201).json({ customer: created });
+    res.status(201).json({ customer: result.created });
   },
 );
 
-customerRouter.get('/:id', requireAuth, requirePermission('customers.view'), (req, res) => {
+customerRouter.get('/available-members/:kind/:groupId', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const { kind, groupId } = req.params;
+  if (!['fixed', 'bid'].includes(String(kind)) || !Number.isSafeInteger(Number(groupId)) || Number(groupId) < 1) {
+    return res.status(400).json({ error: 'Invalid group' });
+  }
+  const fixed = kind === 'fixed';
+  if (!req.user?.permissions.includes(fixed ? 'fixed_chit.manage' : 'bid_chit.manage')) {
+    return res.status(403).json({ error: 'Missing membership permission' });
+  }
+  const bidExclusion = fixed
+    ? ''
+    : `AND NOT EXISTS (
+        SELECT 1 FROM bid_members m WHERE m.bid_group_id = $1 AND m.customer_id = c.id AND m.status = 'ACTIVE'
+      )`;
+  const customers = await pgQuery(
+    `SELECT c.id, c.customer_code, c.full_name, c.mobile FROM customers c
+     WHERE c.status = 'ACTIVE' ${bidExclusion}
+     ORDER BY LOWER(c.full_name), c.id`,
+    fixed ? [] : [Number(groupId)],
+  );
+  res.json({ customers });
+});
+
+customerRouter.get('/lookup', requireAuth, async (req: AuthenticatedRequest, res) => {
+  const perms = req.user?.permissions || [];
+  if (
+    !perms.includes('customers.view') &&
+    !perms.includes('fixed_chit.manage') &&
+    !perms.includes('bid_chit.manage')
+  ) {
+    res.status(403).json({ error: 'Forbidden: missing customer lookup permission' });
+    return;
+  }
+
+  const mobile = String(req.query.mobile || '').trim();
+  if (!mobile) {
+    res.json({ matches: [] });
+    return;
+  }
+
+  const matches = await findCustomersByMobile(mobile);
+  res.json({ matches });
+});
+
+customerRouter.get(
+  '/:id/export',
+  requireAuth,
+  requirePermission('customers.view'),
+  requirePermission('reports.export'),
+  async (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    const profile = await loadCustomerProfilePayload(id);
+    if (!profile) {
+      res.status(404).json({ error: 'Customer not found' });
+      return;
+    }
+
+    const company = await pgQueryOne<Record<string, unknown>>('SELECT * FROM company_settings LIMIT 1');
+    const normalizedCompany = company
+      ? {
+          ...company,
+          client_confirmations_json: toJsonString(company.client_confirmations_json, '{}'),
+        }
+      : company;
+    const generatedAt = new Date().toISOString();
+
+    await recordAuditLog({
+      user: req.user,
+      action: 'CUSTOMER_REPORT_EXPORTED',
+      entityType: 'customers',
+      entityId: id,
+      details: {
+        customerId: id,
+        customerCode: (profile.customer as { customer_code: string }).customer_code,
+      },
+      ipAddress: req.ip,
+    });
+
+    res.json({
+      generatedAt,
+      company: normalizedCompany,
+      customer: profile.customer,
+      kyc: {
+        overallStatus: profile.kycSummary.evaluation.overallStatus,
+        aadhaar: {
+          status: profile.kycSummary.aadhaar.status,
+          maskedNumber: profile.kycSummary.aadhaar.maskedNumber,
+          updatedAt: profile.kycSummary.aadhaar.updatedAt,
+          verifiedByName: profile.kycSummary.aadhaar.verifiedByName,
+          rejectionReason: profile.kycSummary.aadhaar.rejectionReason,
+        },
+        pan: {
+          status: profile.kycSummary.pan.status,
+          maskedNumber: profile.kycSummary.pan.maskedNumber,
+          updatedAt: profile.kycSummary.pan.updatedAt,
+          verifiedByName: profile.kycSummary.pan.verifiedByName,
+          rejectionReason: profile.kycSummary.pan.rejectionReason,
+        },
+      },
+      fixedMemberships: profile.fixedMemberships,
+      bidMemberships: profile.bidMemberships,
+      payments: profile.payments,
+      installmentSchedule: profile.installmentSchedule,
+      financialSummary: profile.financialSummary,
+    });
+  },
+);
+
+customerRouter.get('/:id', requireAuth, requirePermission('customers.view'), async (req, res) => {
   const id = Number(req.params.id);
-  const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
-  if (!customer) {
+  const profile = await loadCustomerProfilePayload(id);
+  if (!profile) {
     res.status(404).json({ error: 'Customer not found' });
     return;
   }
 
-  const fixedMemberships = db
-    .prepare(
-      `SELECT fc.*, fg.group_name, fg.group_code, fs.chit_value_paise,
-              COALESCE((SELECT SUM(fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as total_paid_paise
-       FROM fixed_customers fc
-       JOIN fixed_groups fg ON fg.id = fc.group_id
-       JOIN fixed_series fs ON fs.series_code = fc.series_code
-       WHERE fc.customer_id = ?
-       ORDER BY fc.id DESC`,
-    )
-    .all(id);
-
-  const bidMemberships = db
-    .prepare(
-      `SELECT bm.*, bg.group_name, bg.group_code, bs.name as scheme_name, bs.chit_value_paise,
-              COALESCE((SELECT SUM(md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id), 0) as total_paid_paise,
-              COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID'), 0) as outstanding_paise
-       FROM bid_members bm
-       JOIN bid_group bg ON bg.id = bm.bid_group_id
-       JOIN bid_scheme bs ON bs.id = bg.scheme_id
-       WHERE bm.customer_id = ?
-       ORDER BY bm.id DESC`,
-    )
-    .all(id);
-
-  const payments = db
-    .prepare(
-      `SELECT p.*, u.full_name as recorded_by_name
-       FROM payments p
-       LEFT JOIN users u ON u.id = p.recorded_by
-       WHERE p.customer_id = ?
-       ORDER BY p.payment_date DESC, p.id DESC`,
-    )
-    .all(id);
-
-  const outstandingDues = db
-    .prepare(
-      `SELECT 'FIXED' as chit_category, fd.id as due_id, fd.fixed_customer_id as membership_id,
-              fg.group_name, fd.month_number, fd.due_date, fd.installment_paise, fd.amount_paid_paise,
-              (fd.installment_paise - fd.amount_paid_paise) as balance_paise, fd.status
-       FROM fixed_dues fd
-       JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
-       JOIN fixed_groups fg ON fg.id = fc.group_id
-       WHERE fd.customer_id = ? AND fd.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE')
-       UNION ALL
-       SELECT 'BID' as chit_category, md.id as due_id, md.bid_member_id as membership_id,
-              bg.group_name, md.month_number, md.due_date, md.installment_paise, md.amount_paid_paise,
-              (md.installment_paise - md.amount_paid_paise) as balance_paise, md.status
-       FROM member_dues md
-       JOIN bid_group bg ON bg.id = md.bid_group_id
-       WHERE md.customer_id = ? AND md.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE')
-       ORDER BY due_date ASC`,
-    )
-    .all(id, id);
-
-  const receipts = db
-    .prepare(
-      `SELECT r.*, p.payment_code, p.payment_status
-       FROM receipts r
-       JOIN payments p ON p.id = r.payment_id
-       WHERE r.customer_id = ?
-       ORDER BY r.id DESC`,
-    )
-    .all(id);
-
-  const payouts = db
-    .prepare(
-      `SELECT * FROM payouts WHERE customer_id = ? ORDER BY payout_date DESC, id DESC`,
-    )
-    .all(id);
-
-  const activityLogs = db
-    .prepare(
-      `SELECT * FROM audit_logs
-       WHERE (entity_type = 'customers' AND entity_id = ?)
-          OR details_json LIKE ?
-       ORDER BY id DESC
-       LIMIT 50`,
-    )
-    .all(String(id), `%"customerId":${id}%`);
-
-  const kycSummary = getCustomerKycSummary(id);
-
-  res.json({
-    customer,
-    fixedMemberships,
-    bidMemberships,
-    payments,
-    outstandingDues,
-    receipts,
-    payouts,
-    activityLogs,
-    kycSummary,
-  });
+  res.json(profile);
 });
 
 customerRouter.put(
   '/:id',
   requireAuth,
   requirePermission('customers.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const id = Number(req.params.id);
-    const existing = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
+    const existing = await pgQueryOne<{ customer_code: string }>(
+      'SELECT customer_code FROM customers WHERE id = $1',
+      [id],
+    );
     if (!existing) {
       res.status(404).json({ error: 'Customer not found' });
       return;
@@ -278,16 +703,28 @@ customerRouter.put(
 
     const parsed = customerSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid customer data', issues: parsed.error.issues });
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid customer data',
+        issues: parsed.error.issues,
+      });
       return;
     }
 
     const d = parsed.data;
     const mobile = normalizeMobile(d.mobile);
+    const alternateMobile = d.alternateMobile ? normalizeMobile(d.alternateMobile) : null;
 
-    const dupMobile = db
-      .prepare('SELECT id, full_name FROM customers WHERE mobile = ? AND id != ?')
-      .get(mobile, id) as { id: number; full_name: string } | undefined;
+    if (alternateMobile && alternateMobile === mobile) {
+      res
+        .status(400)
+        .json({ error: 'Alternate mobile number must be different from primary mobile number.' });
+      return;
+    }
+
+    const dupMobile = await pgQueryOne<{ id: number; full_name: string }>(
+      'SELECT id, full_name FROM customers WHERE mobile = $1 AND id != $2',
+      [mobile, id],
+    );
     if (dupMobile) {
       res.status(409).json({
         error: `Another customer (${dupMobile.full_name}) already uses mobile ${mobile}.`,
@@ -295,35 +732,139 @@ customerRouter.put(
       return;
     }
 
-    db.prepare(
+    const updated = await pgQueryOne(
       `UPDATE customers
-       SET full_name = ?, mobile = ?, email = ?, address = ?, date_of_birth = ?,
-           government_id_ref = ?, registration_date = ?, status = ?, notes = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(
-      d.fullName.trim(),
-      mobile,
-      d.email ? d.email.trim().toLowerCase() : null,
-      d.address.trim(),
-      d.dateOfBirth || null,
-      sanitizeGovIdRef(d.governmentIdRef),
-      d.registrationDate,
-      d.status,
-      d.notes ? d.notes.trim() : null,
-      id,
+       SET full_name = $1, father_husband_name = $2, gender = $3, mobile = $4, alternate_mobile = $5,
+           email = $6, address = $7, city = $8, district = $9, state = $10, pin_code = $11,
+           date_of_birth = $12, government_id_ref = $13, registration_date = $14, status = $15, notes = $16,
+           updated_at = NOW()
+       WHERE id = $17
+       RETURNING *`,
+      [
+        d.fullName.trim(),
+        cleanOptionalText(d.fatherHusbandName),
+        cleanOptionalText(d.gender),
+        mobile,
+        alternateMobile,
+        d.email ? d.email.trim().toLowerCase() : null,
+        d.address.trim(),
+        cleanOptionalText(d.city),
+        cleanOptionalText(d.district),
+        cleanOptionalText(d.state),
+        cleanOptionalText(d.pinCode),
+        d.dateOfBirth || null,
+        sanitizeGovIdRef(d.governmentIdRef),
+        d.registrationDate,
+        d.status,
+        cleanOptionalText(d.notes),
+        id,
+      ],
     );
 
-    const updated = db.prepare('SELECT * FROM customers WHERE id = ?').get(id);
-
-    recordAuditLog({
+    await recordAuditLog({
       user: req.user,
       action: 'CUSTOMER_UPDATED',
       entityType: 'customers',
       entityId: id,
-      details: { fullName: d.fullName.trim(), status: d.status },
+      details: {
+        customerId: id,
+        customerCode: existing.customer_code,
+        fullName: d.fullName.trim(),
+        status: d.status,
+      },
       ipAddress: req.ip,
     });
 
     res.json({ customer: updated });
+  },
+);
+
+customerRouter.delete(
+  '/:id',
+  requireAuth,
+  requirePermission('customers.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid customer ID.' });
+      return;
+    }
+
+    const outcome = await runPgTransaction(async (client) => {
+      const customer = await pgQueryOne<{ id: number; customer_code: string; full_name: string }>(
+        'SELECT id, customer_code, full_name FROM customers WHERE id = $1 FOR UPDATE',
+        [id],
+        client,
+      );
+      if (!customer) {
+        return { errorStatus: 404, error: 'Customer not found.' };
+      }
+
+      const deps = await pgQueryOne<{
+        fixed_count: number;
+        bid_count: number;
+        payment_count: number;
+        receipt_count: number;
+        payout_count: number;
+      }>(
+        `SELECT
+          (SELECT COUNT(*) FROM fixed_customers WHERE customer_id = $1) AS fixed_count,
+          (SELECT COUNT(*) FROM bid_members WHERE customer_id = $1) AS bid_count,
+          (SELECT COUNT(*) FROM payments WHERE customer_id = $1) AS payment_count,
+          (SELECT COUNT(*) FROM receipts WHERE customer_id = $1) AS receipt_count,
+          (SELECT COUNT(*) FROM payouts WHERE customer_id = $1) AS payout_count`,
+        [id],
+        client,
+      );
+
+      const blockers: string[] = [];
+      if ((deps?.fixed_count ?? 0) > 0) blockers.push(`${deps!.fixed_count} Fixed Chit membership(s)`);
+      if ((deps?.bid_count ?? 0) > 0) blockers.push(`${deps!.bid_count} Bid Chit membership(s)`);
+      if ((deps?.payment_count ?? 0) > 0) blockers.push(`${deps!.payment_count} payment record(s)`);
+      if ((deps?.receipt_count ?? 0) > 0) blockers.push(`${deps!.receipt_count} receipt record(s)`);
+      if ((deps?.payout_count ?? 0) > 0) blockers.push(`${deps!.payout_count} payout record(s)`);
+
+      if (blockers.length > 0) {
+        return {
+          errorStatus: 409,
+          error: `Cannot delete ${customer.full_name} (${customer.customer_code}) because linked financial records exist: ${blockers.join(', ')}. Remove eligible memberships first or mark the customer INACTIVE/CLOSED to preserve audit history.`,
+          dependencies: deps,
+        };
+      }
+
+      await pgExecute(
+        `DELETE FROM enrollment_idempotency_keys
+         WHERE expires_at < NOW() OR response_body->'customer'->>'id' = $1`,
+        [String(id)],
+        client,
+      );
+      await pgExecute('DELETE FROM kyc_audit_logs WHERE customer_id = $1', [id], client);
+      await pgExecute('DELETE FROM customer_documents WHERE customer_id = $1', [id], client);
+      await pgExecute('DELETE FROM customers WHERE id = $1', [id], client);
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'CUSTOMER_DELETED',
+          entityType: 'customers',
+          entityId: id,
+          details: { customerCode: customer.customer_code, fullName: customer.full_name },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { deleted: true, customer };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({
+        error: outcome.error,
+        ...(outcome.dependencies ? { dependencies: outcome.dependencies } : {}),
+      });
+      return;
+    }
+
+    res.json({ ok: true, deletedCustomer: outcome.customer });
   },
 );

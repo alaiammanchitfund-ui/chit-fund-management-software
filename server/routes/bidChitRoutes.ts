@@ -1,6 +1,17 @@
+import { bidMemberPaymentStatus } from '../../shared/bidMemberPayment';
+import { businessNow } from '../../shared/businessDate';
 import { Router } from 'express';
+import type { PoolClient } from 'pg';
 import { z } from 'zod';
-import { db, runInTransaction } from '../db/database';
+import {
+  nextPgSequenceId,
+  parseJsonValue,
+  pgExecute,
+  pgQuery,
+  pgQueryOne,
+  runPgTransaction,
+  toJsonString,
+} from '../db/postgres';
 import { calculateBidMonth } from '../../shared/bidChitEngine';
 import { addMonthsIsoDate } from '../../shared/fixedChitEngine';
 import type { RoundingPolicy } from '../../shared/money';
@@ -12,23 +23,38 @@ import {
   requirePermission,
   type AuthenticatedRequest,
 } from '../security/auth';
+import {
+  EnrollmentValidationError,
+  getCachedIdempotentResponse,
+  inlineCustomerSchema,
+  resolveOrCreateCustomerInTx,
+  storeIdempotentResponse,
+} from '../services/customerEnrollmentService';
 
 export const bidChitRouter = Router();
 
-function loadBidSchemeById(schemeId: number): BidScheme {
-  const row = db.prepare('SELECT * FROM bid_scheme WHERE id = ?').get(schemeId) as
-    | {
-        id: number;
-        scheme_code: string;
-        name: string;
-        chit_value_paise: number;
-        duration_months: number;
-        base_installment_paise: number;
-        bid_method: BidMethod;
-        commission_bps: number;
-        reserved_months_json: string;
-      }
-    | undefined;
+async function nextBidGroupNamePg(client?: PoolClient): Promise<string> {
+  const row = await pgQueryOne<{ last: number }>(
+    `SELECT COALESCE(MAX(CASE WHEN group_name ~ '^BID[0-9]+$' THEN SUBSTRING(group_name FROM 4)::integer ELSE 0 END), 0) AS last
+     FROM bid_group`,
+    [],
+    client,
+  );
+  return 'BID' + ((row?.last ?? 0) + 1);
+}
+
+async function loadBidSchemeById(schemeId: number, client?: PoolClient): Promise<BidScheme> {
+  const row = await pgQueryOne<{
+    id: number;
+    scheme_code: string;
+    name: string;
+    chit_value_paise: number;
+    duration_months: number;
+    base_installment_paise: number;
+    bid_method: BidMethod;
+    commission_bps: number;
+    reserved_months_json: unknown;
+  }>('SELECT * FROM bid_scheme WHERE id = $1', [schemeId], client);
   if (!row) throw new Error('Bid scheme not found');
   return {
     id: row.id,
@@ -39,24 +65,24 @@ function loadBidSchemeById(schemeId: number): BidScheme {
     baseInstallmentPaise: row.base_installment_paise,
     bidMethod: row.bid_method,
     commissionBps: row.commission_bps,
-    reservedMonths: JSON.parse(row.reserved_months_json) as number[],
+    reservedMonths: parseJsonValue<number[]>(row.reserved_months_json, []),
   };
 }
 
-function loadStandardSchedule(schemeId: number): BidStandardScheduleRow[] {
-  const rows = db
-    .prepare(
-      `SELECT month_number, standard_bid_paise, is_reserved, notes
-       FROM bid_standard_schedule
-       WHERE scheme_id = ?
-       ORDER BY month_number ASC`,
-    )
-    .all(schemeId) as Array<{
+async function loadStandardSchedule(schemeId: number, client?: PoolClient): Promise<BidStandardScheduleRow[]> {
+  const rows = await pgQuery<{
     month_number: number;
     standard_bid_paise: number | null;
-    is_reserved: number;
+    is_reserved: boolean | number;
     notes: string | null;
-  }>;
+  }>(
+    `SELECT month_number, standard_bid_paise, is_reserved, notes
+     FROM bid_standard_schedule
+     WHERE scheme_id = $1
+     ORDER BY month_number ASC`,
+    [schemeId],
+    client,
+  );
 
   return rows.map((r) => ({
     monthNumber: r.month_number,
@@ -66,38 +92,42 @@ function loadStandardSchedule(schemeId: number): BidStandardScheduleRow[] {
   }));
 }
 
-bidChitRouter.get('/schemes', requireAuth, requirePermission('bid_chit.view'), (_req, res) => {
-  const schemes = db.prepare('SELECT * FROM bid_scheme ORDER BY chit_value_paise ASC').all();
-  const bid1L = db.prepare(`SELECT id FROM bid_scheme WHERE scheme_code = 'BID_1L'`).get() as
-    | { id: number }
-    | undefined;
-  const standardSchedule = bid1L ? loadStandardSchedule(bid1L.id) : [];
+bidChitRouter.get('/schemes', requireAuth, requirePermission('bid_chit.view'), async (_req, res) => {
+  const schemes = (await pgQuery<Record<string, unknown>>('SELECT * FROM bid_scheme ORDER BY chit_value_paise ASC')).map(
+    (s) => ({
+      ...s,
+      reserved_months_json: toJsonString(s.reserved_months_json, '[]'),
+    }),
+  );
+  const bid1L = await pgQueryOne<{ id: number }>(
+    `SELECT id FROM bid_scheme WHERE scheme_code = 'BID_1L'`,
+  );
+  const standardSchedule = bid1L ? await loadStandardSchedule(bid1L.id) : [];
   res.json({ schemes, standardSchedule });
 });
 
-bidChitRouter.get('/groups', requireAuth, requirePermission('bid_chit.view'), (_req, res) => {
-  const groups = db
-    .prepare(
-      `SELECT bg.*, bs.scheme_code, bs.name as scheme_name, bs.chit_value_paise,
-              bs.duration_months, bs.base_installment_paise, bs.bid_method, bs.commission_bps,
-              (SELECT COUNT(*) FROM bid_members bm WHERE bm.bid_group_id = bg.id AND bm.status = 'ACTIVE') as enrolled_members,
-              (SELECT COUNT(*) FROM bid_month bmo WHERE bmo.bid_group_id = bg.id AND bmo.status = 'FINALIZED') as finalized_months
-       FROM bid_group bg
-       JOIN bid_scheme bs ON bs.id = bg.scheme_id
-       ORDER BY bg.id DESC`,
-    )
-    .all();
+bidChitRouter.get('/groups', requireAuth, requirePermission('bid_chit.view'), async (_req, res) => {
+  const groups = await pgQuery(
+    `SELECT bg.*, bs.scheme_code, bs.name as scheme_name, bs.chit_value_paise,
+            bs.duration_months, bs.base_installment_paise, bs.bid_method, bs.commission_bps,
+            (SELECT COUNT(*) FROM bid_members bm WHERE bm.bid_group_id = bg.id AND bm.status = 'ACTIVE') as enrolled_members,
+            (SELECT COUNT(*) FROM bid_members bm WHERE bm.bid_group_id = bg.id AND bm.status = 'ACTIVE') as active_members,
+            (SELECT COUNT(*) FROM bid_members bm WHERE bm.bid_group_id = bg.id AND bm.status = 'COMPLETED') as completed_members,
+            (SELECT COUNT(*) FROM bid_month bmo WHERE bmo.bid_group_id = bg.id AND bmo.status = 'FINALIZED') as finalized_months
+     FROM bid_group bg
+     JOIN bid_scheme bs ON bs.id = bg.scheme_id
+     ORDER BY bg.id DESC`,
+  );
 
-  res.json({ groups });
+  res.json({ groups, nextGroupName: await nextBidGroupNamePg() });
 });
 
 bidChitRouter.post(
   '/groups',
   requireAuth,
   requirePermission('bid_chit.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
-      groupName: z.string().min(2).max(150),
       schemeId: z.number().int().positive(),
       memberCount: z.number().int().min(2).max(100),
       roundingPolicy: z.enum(['FLOOR', 'ROUND_HALF_UP', 'CEIL']).default('FLOOR'),
@@ -113,232 +143,586 @@ bidChitRouter.post(
     }
 
     const d = parsed.data;
-    const scheme = loadBidSchemeById(d.schemeId);
+    let scheme: BidScheme;
+    try {
+      scheme = await loadBidSchemeById(d.schemeId);
+    } catch {
+      res.status(404).json({ error: 'Bid scheme not found' });
+      return;
+    }
 
-    const groupId = runInTransaction(() => {
-      const maxRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM bid_group').get() as {
-        maxId: number;
-      };
-      const groupCode = `BD-${scheme.schemeCode.replace('BID_', '')}-${String(maxRow.maxId + 1).padStart(3, '0')}`;
+    const created = await runPgTransaction(async (client) => {
+      // Lock bid_scheme rows cleanly to serialize BID<N> name allocation across schemes
+      await client.query(`SELECT id FROM bid_scheme ORDER BY id FOR UPDATE`);
 
-      const insert = db
-        .prepare(
-          `INSERT INTO bid_group (
-            group_code, group_name, scheme_id, member_count, rounding_policy,
-            winner_receives_dividend, allow_duplicate_winners, max_bid_bps, start_date
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
+      const newGroupId = await nextPgSequenceId('bid_group', 'id', client);
+      const groupCode = `BD-${scheme.schemeCode.replace('BID_', '')}-${String(newGroupId).padStart(3, '0')}`;
+      const groupName = await nextBidGroupNamePg(client);
+
+      const groupRow = await pgQueryOne<{ id: number; group_name: string } & Record<string, unknown>>(
+        `INSERT INTO bid_group (
+          id, group_code, group_name, scheme_id, member_count, rounding_policy,
+          winner_receives_dividend, allow_duplicate_winners, max_bid_bps, start_date
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING *`,
+        [
+          newGroupId,
           groupCode,
-          d.groupName.trim(),
+          groupName,
           scheme.id,
           d.memberCount,
           d.roundingPolicy,
-          d.winnerReceivesDividend ? 1 : 0,
-          d.allowDuplicateWinners ? 1 : 0,
+          d.winnerReceivesDividend,
+          d.allowDuplicateWinners,
           d.maxBidBps,
           d.startDate,
-        );
-
-      const newGroupId = Number(insert.lastInsertRowid);
-
-      // Initialize all monthly slots (1..duration) as PENDING (marking Month 2 and Final as is_reserved = 1)
-      const insertMonth = db.prepare(`
-        INSERT INTO bid_month (
-          bid_group_id, month_number, due_date, is_reserved, installment_paise, status
-        ) VALUES (?, ?, ?, ?, ?, 'PENDING')
-      `);
+        ],
+        client,
+      );
 
       for (let m = 1; m <= scheme.durationMonths; m += 1) {
         const isReserved = m === 2 || m === scheme.durationMonths;
         const dueDate = addMonthsIsoDate(d.startDate, m - 1);
-        insertMonth.run(newGroupId, m, dueDate, isReserved ? 1 : 0, scheme.baseInstallmentPaise);
+        await client.query(
+          `INSERT INTO bid_month (
+            bid_group_id, month_number, due_date, is_reserved, installment_paise, status
+          ) VALUES ($1, $2, $3, $4, $5, 'PENDING')`,
+          [newGroupId, m, dueDate, isReserved, scheme.baseInstallmentPaise],
+        );
       }
 
-      return newGroupId;
-    });
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'BID_GROUP_CREATED',
+          entityType: 'bid_group',
+          entityId: newGroupId,
+          details: { groupName, schemeCode: scheme.schemeCode, memberCount: d.memberCount },
+          ipAddress: req.ip,
+        },
+        client,
+      );
 
-    const created = db.prepare('SELECT * FROM bid_group WHERE id = ?').get(groupId);
-    recordAuditLog({
-      user: req.user,
-      action: 'BID_GROUP_CREATED',
-      entityType: 'bid_group',
-      entityId: groupId,
-      details: { groupName: d.groupName.trim(), schemeCode: scheme.schemeCode, memberCount: d.memberCount },
-      ipAddress: req.ip,
+      return groupRow;
     });
 
     res.status(201).json({ group: created });
   },
 );
 
-bidChitRouter.get('/groups/:id', requireAuth, requirePermission('bid_chit.view'), (req, res) => {
+bidChitRouter.get('/groups/:id', requireAuth, requirePermission('bid_chit.view'), async (req, res) => {
   const id = Number(req.params.id);
-  const group = db
-    .prepare(
-      `SELECT bg.*, bs.scheme_code, bs.name as scheme_name, bs.chit_value_paise,
-              bs.duration_months, bs.base_installment_paise, bs.bid_method, bs.commission_bps
-       FROM bid_group bg
-       JOIN bid_scheme bs ON bs.id = bg.scheme_id
-       WHERE bg.id = ?`,
-    )
-    .get(id);
+  const group = await pgQueryOne(
+    `SELECT bg.*, bs.scheme_code, bs.name as scheme_name, bs.chit_value_paise,
+            bs.duration_months, bs.base_installment_paise, bs.bid_method, bs.commission_bps
+     FROM bid_group bg
+     JOIN bid_scheme bs ON bs.id = bg.scheme_id
+     WHERE bg.id = $1`,
+    [id],
+  );
 
   if (!group) {
     res.status(404).json({ error: 'Bid Chit group not found' });
     return;
   }
 
-  const members = db
-    .prepare(
-      `SELECT bm.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
-              COALESCE((SELECT SUM(md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id), 0) as total_paid_paise,
-              COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID'), 0) as outstanding_paise
-       FROM bid_members bm
-       JOIN customers c ON c.id = bm.customer_id
-       WHERE bm.bid_group_id = ?
-       ORDER BY bm.slot_number ASC`,
-    )
-    .all(id);
+  const today = businessNow().date;
+  const memberRows = await pgQuery<
+    Record<string, unknown> & {
+      outstanding_paise: number;
+      total_paid_paise: number;
+      overdue_installments: number;
+      paid_installments: number;
+    }
+  >(
+    `SELECT bm.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
+            COALESCE((SELECT SUM(md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id), 0) as total_paid_paise,
+            COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID'), 0) as outstanding_paise,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status = 'PAID'), 0) as paid_installments,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise), 0) as pending_installments,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise AND (md.status = 'OVERDUE' OR md.due_date < $1)), 0) as overdue_installments
+     FROM bid_members bm
+     JOIN customers c ON c.id = bm.customer_id
+     WHERE bm.bid_group_id = $2
+     ORDER BY bm.slot_number ASC`,
+    [today, id],
+  );
 
-  const months = db
-    .prepare(
-      `SELECT bmo.*, c.full_name as winner_customer_name, c.customer_code as winner_customer_code,
-              po.id as payout_record_id, po.payout_code, po.payout_date, po.status as payout_record_status
-       FROM bid_month bmo
-       LEFT JOIN customers c ON c.id = bmo.winner_customer_id
-       LEFT JOIN payouts po ON po.bid_month_id = bmo.id
-       WHERE bmo.bid_group_id = ?
-       ORDER BY bmo.month_number ASC`,
-    )
-    .all(id);
+  const members = memberRows.map((m) => ({
+    ...m,
+    has_won: m.has_won ? 1 : 0,
+    payment_status: bidMemberPaymentStatus(m),
+  }));
 
-  res.json({ group, members, months });
+  const monthRows = await pgQuery<
+    Record<string, unknown> & {
+      month_number: number;
+      due_date: string;
+      is_reserved: boolean | number;
+      status: string;
+      winner_customer_name: string | null;
+      payout_record_id: number | null;
+      paid_members_count: number;
+      unpaid_members_count: number;
+      overdue_members_count: number;
+      collected_paise: number;
+      snapshot_json: unknown;
+    }
+  >(
+    `SELECT bmo.*,
+            (bmo.snapshot_json->>'memberCount')::integer as finalized_member_count,
+            c.full_name as winner_customer_name, c.customer_code as winner_customer_code,
+            c.mobile as winner_customer_mobile,
+            po.id as payout_record_id, po.payout_code, po.payout_date, po.status as payout_record_status,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_month_id = bmo.id AND (md.status = 'PAID' OR md.amount_paid_paise >= md.installment_paise)), 0) as paid_members_count,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_month_id = bmo.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise), 0) as unpaid_members_count,
+            COALESCE((SELECT COUNT(*) FROM member_dues md WHERE md.bid_month_id = bmo.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise AND (md.status = 'OVERDUE' OR md.due_date < $1)), 0) as overdue_members_count,
+            COALESCE((SELECT SUM(md.amount_paid_paise) FROM member_dues md WHERE md.bid_month_id = bmo.id), 0) as collected_paise,
+            COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.bid_month_id = bmo.id AND md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise), 0) as remaining_paise,
+            COALESCE((SELECT SUM(md.installment_paise) FROM member_dues md WHERE md.bid_month_id = bmo.id), 0) as total_due_paise
+     FROM bid_month bmo
+     LEFT JOIN customers c ON c.id = bmo.winner_customer_id
+     LEFT JOIN payouts po ON po.bid_month_id = bmo.id
+     WHERE bmo.bid_group_id = $2
+     ORDER BY bmo.month_number ASC`,
+    [today, id],
+  );
+
+  const firstPendingMonth = monthRows.find((m) => m.status !== 'FINALIZED')?.month_number ?? null;
+
+  const months = monthRows.map((m) => {
+    const isPastDue = m.due_date < today;
+    const isFuture = m.due_date > today;
+    let displayStatus:
+      | 'COMPLETED'
+      | 'UNPAID'
+      | 'PAYMENT_PENDING'
+      | 'WINNER_SELECTED'
+      | 'COMPANY_RESERVED'
+      | 'AUCTION_PENDING'
+      | 'UPCOMING';
+
+    if (m.status === 'FINALIZED') {
+      if (
+        !isFuture &&
+        (Number(m.overdue_members_count || 0) > 0 || (isPastDue && Number(m.unpaid_members_count || 0) > 0))
+      ) {
+        displayStatus = 'UNPAID';
+      } else if (Number(m.unpaid_members_count || 0) > 0) {
+        if (!m.is_reserved && m.winner_customer_name && Number(m.collected_paise || 0) === 0 && !m.payout_record_id) {
+          displayStatus = 'WINNER_SELECTED';
+        } else {
+          displayStatus = 'PAYMENT_PENDING';
+        }
+      } else {
+        displayStatus = 'COMPLETED';
+      }
+    } else if (isPastDue) {
+      displayStatus = 'UNPAID';
+    } else if (m.is_reserved) {
+      displayStatus = 'COMPANY_RESERVED';
+    } else if (m.due_date === today || m.month_number === firstPendingMonth) {
+      displayStatus = 'AUCTION_PENDING';
+    } else {
+      displayStatus = 'UPCOMING';
+    }
+
+    return {
+      ...m,
+      snapshot_json: toJsonString(m.snapshot_json, '{}'),
+      display_status: displayStatus,
+    };
+  });
+
+  const monthDues = await pgQuery(
+    `SELECT md.id as due_id, md.bid_month_id, md.bid_member_id, md.customer_id,
+            md.month_number, md.due_date, md.installment_paise, md.amount_paid_paise,
+            (md.installment_paise - md.amount_paid_paise) as balance_paise,
+            md.status as raw_status,
+            bm.membership_code, bm.slot_number,
+            c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile
+     FROM member_dues md
+     JOIN bid_members bm ON bm.id = md.bid_member_id
+     JOIN customers c ON c.id = bm.customer_id
+     WHERE md.bid_group_id = $1
+     ORDER BY md.month_number ASC, bm.slot_number ASC`,
+    [id],
+  );
+
+  res.json({ group, members, months, monthDues });
+});
+
+bidChitRouter.get('/members/:memberId', requireAuth, requirePermission('bid_chit.view'), async (req, res) => {
+  const memberId = Number(req.params.memberId);
+  const member = await pgQueryOne<{ id: number; bid_group_id: number } & Record<string, unknown>>(
+    `SELECT bm.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
+            bg.group_name, bg.group_code, bg.status as group_status, bg.member_count,
+            bs.name as scheme_name, bs.scheme_code, bs.chit_value_paise, bs.duration_months,
+            bs.base_installment_paise, bs.bid_method,
+            COALESCE((SELECT SUM(md.installment_paise) FROM member_dues md WHERE md.bid_member_id = bm.id), 0) as total_due_paise,
+            COALESCE((SELECT SUM(md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id), 0) as total_paid_paise,
+            COALESCE((SELECT SUM(md.installment_paise - md.amount_paid_paise) FROM member_dues md WHERE md.bid_member_id = bm.id AND md.status != 'PAID'), 0) as remaining_paise
+     FROM bid_members bm
+     JOIN customers c ON c.id = bm.customer_id
+     JOIN bid_group bg ON bg.id = bm.bid_group_id
+     JOIN bid_scheme bs ON bs.id = bg.scheme_id
+     WHERE bm.id = $1`,
+    [memberId],
+  );
+
+  if (!member) {
+    res.status(404).json({ error: 'Bid Chit membership not found' });
+    return;
+  }
+
+  const dues = await pgQuery(
+    `SELECT md.*, (md.installment_paise - md.amount_paid_paise) as balance_paise,
+            bmo.auction_date, bmo.applied_bid_paise, bmo.individual_dividend_paise, bmo.is_reserved,
+            bmo.payout_paise as month_payout_paise, bmo.winner_customer_id,
+            (SELECT p.id FROM payments p WHERE p.member_due_id = md.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as latest_payment_id,
+            (SELECT p.payment_date FROM payments p WHERE p.member_due_id = md.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as paid_date,
+            (SELECT p.payment_method FROM payments p WHERE p.member_due_id = md.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as payment_method,
+            (SELECT p.transaction_ref FROM payments p WHERE p.member_due_id = md.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as transaction_ref,
+            (SELECT u.full_name FROM payments p LEFT JOIN users u ON u.id = p.recorded_by WHERE p.member_due_id = md.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as recorded_by_name,
+            (SELECT r.id FROM payments p JOIN receipts r ON r.payment_id = p.id WHERE p.member_due_id = md.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as receipt_id,
+            (SELECT r.receipt_number FROM payments p JOIN receipts r ON r.payment_id = p.id WHERE p.member_due_id = md.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as receipt_number
+     FROM member_dues md
+     JOIN bid_month bmo ON bmo.id = md.bid_month_id
+     WHERE md.bid_member_id = $1
+     ORDER BY md.month_number ASC`,
+    [memberId],
+  );
+
+  const upcomingMonths = await pgQuery(
+    `SELECT month_number, due_date, auction_date, is_reserved, installment_paise, status
+     FROM bid_month
+     WHERE bid_group_id = $1 AND status != 'FINALIZED'
+     ORDER BY month_number ASC`,
+    [member.bid_group_id],
+  );
+
+  res.json({
+    member: { ...member, has_won: member.has_won ? 1 : 0 },
+    dues,
+    upcomingMonths,
+  });
 });
 
 bidChitRouter.post(
   '/groups/:id/members',
   requireAuth,
   requirePermission('bid_chit.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const groupId = Number(req.params.id);
     const schema = z.object({
-      customerId: z.number().int().positive(),
+      customerId: z.number().int().positive().optional(),
+      customerDetails: inlineCustomerSchema.optional(),
       joinedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      idempotencyKey: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid member registration payload', issues: parsed.error.issues });
-      return;
-    }
-
-    const group = db.prepare('SELECT * FROM bid_group WHERE id = ?').get(groupId) as
-      | { id: number; group_code: string; member_count: number; status: string }
-      | undefined;
-    if (!group) {
-      res.status(404).json({ error: 'Bid group not found' });
-      return;
-    }
-
-    const customer = db.prepare('SELECT id, full_name, status, kyc_status FROM customers WHERE id = ?').get(parsed.data.customerId) as
-      | { id: number; full_name: string; status: string; kyc_status: string }
-      | undefined;
-    if (!customer) {
-      res.status(404).json({ error: 'Customer not found' });
-      return;
-    }
-    if (customer.status === 'BLACKLISTED' || customer.status === 'CLOSED') {
-      res.status(400).json({ error: `Cannot enroll customer with status ${customer.status}.` });
-      return;
-    }
-    const kycPolicy = db
-      .prepare('SELECT kyc_require_before_chit_enrollment FROM company_settings LIMIT 1')
-      .get() as { kyc_require_before_chit_enrollment?: number } | undefined;
-    if (kycPolicy?.kyc_require_before_chit_enrollment && customer.kyc_status !== 'VERIFIED') {
-      res.status(403).json({
-        error: `KYC verification is required before chit enrollment (current KYC status: ${customer.kyc_status}).`,
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid member registration payload',
+        issues: parsed.error.issues,
       });
       return;
     }
 
-    const currentCount = (
-      db
-        .prepare(`SELECT COUNT(*) as cnt FROM bid_members WHERE bid_group_id = ? AND status = 'ACTIVE'`)
-        .get(groupId) as { cnt: number }
-    ).cnt;
-    if (currentCount >= group.member_count) {
-      res.status(409).json({
-        error: `Group is already at configured capacity (${group.member_count} members).`,
-      });
+    const d = parsed.data;
+    if (!d.customerId && !d.customerDetails) {
+      res.status(400).json({ error: 'Customer details or customer ID are required.' });
       return;
     }
 
-    const memberId = runInTransaction(() => {
-      const nextSlotRow = db
-        .prepare('SELECT COALESCE(MAX(slot_number), 0) as maxSlot FROM bid_members WHERE bid_group_id = ?')
-        .get(groupId) as { maxSlot: number };
-      const slotNumber = nextSlotRow.maxSlot + 1;
-      const maxIdRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM bid_members').get() as {
-        maxId: number;
-      };
-      const membershipCode = `BDM-${String(maxIdRow.maxId + 1).padStart(4, '0')}`;
+    const idemKey = d.idempotencyKey ? `BD:${groupId}:${d.idempotencyKey}` : null;
+    const cached = await getCachedIdempotentResponse(idemKey, 'BID');
+    if (cached) {
+      res.status(cached.status).json(cached.body);
+      return;
+    }
 
-      const resInsert = db
-        .prepare(
-          `INSERT INTO bid_members (membership_code, bid_group_id, customer_id, slot_number, joined_date)
-           VALUES (?, ?, ?, ?, ?)`,
-        )
-        .run(membershipCode, groupId, customer.id, slotNumber, parsed.data.joinedDate);
+    try {
+      const outcome = await runPgTransaction(async (client) => {
+        const group = await pgQueryOne<{
+          id: number;
+          group_code: string;
+          group_name: string;
+          member_count: number;
+          status: string;
+        }>('SELECT * FROM bid_group WHERE id = $1 FOR UPDATE', [groupId], client);
 
-      const newMemberId = Number(resInsert.lastInsertRowid);
+        if (!group) {
+          throw new EnrollmentValidationError('Bid group not found', 404);
+        }
 
-      // Backfill member_dues for any already-finalized months in this group
-      const finalizedMonths = db
-        .prepare(`SELECT * FROM bid_month WHERE bid_group_id = ? AND status = 'FINALIZED'`)
-        .all(groupId) as Array<{
-        id: number;
-        month_number: number;
-        due_date: string;
-        is_reserved: number;
-        installment_paise: number;
-      }>;
+        const txReplay = await getCachedIdempotentResponse(idemKey, 'BID', client);
+        if (txReplay) {
+          return { replay: txReplay };
+        }
 
-      const insertDue = db.prepare(`
-        INSERT OR IGNORE INTO member_dues (
-          bid_month_id, bid_group_id, bid_member_id, customer_id, month_number, due_date, installment_paise, amount_paid_paise, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-      `);
-      for (const fm of finalizedMonths) {
-        insertDue.run(
-          fm.id,
-          groupId,
-          newMemberId,
-          customer.id,
-          fm.month_number,
-          fm.due_date,
-          fm.installment_paise,
-          fm.is_reserved ? 'COMPANY_RESERVED' : 'PENDING',
+        if (group.status !== 'ACTIVE') {
+          throw new EnrollmentValidationError('Bid Chit group is not active.', 400);
+        }
+
+        const currentCountRow = await pgQueryOne<{ cnt: number }>(
+          `SELECT COUNT(*) as cnt FROM bid_members WHERE bid_group_id = $1 AND status = 'ACTIVE'`,
+          [groupId],
+          client,
         );
+        const currentCount = currentCountRow?.cnt ?? 0;
+        if (currentCount >= group.member_count) {
+          throw new EnrollmentValidationError(
+            `Group is already at configured capacity (${group.member_count} members).`,
+            409,
+          );
+        }
+
+        const resolvedCustomer = await resolveOrCreateCustomerInTx({
+          client,
+          customerId: d.customerId,
+          customerDetails: d.customerDetails,
+          registrationDate: d.joinedDate,
+          user: req.user,
+          ipAddress: req.ip,
+        });
+
+        const existingActive = await pgQueryOne<{ id: number }>(
+          `SELECT id FROM bid_members WHERE bid_group_id = $1 AND customer_id = $2 AND status = 'ACTIVE'`,
+          [groupId, resolvedCustomer.id],
+          client,
+        );
+        if (existingActive) {
+          throw new EnrollmentValidationError(
+            `${resolvedCustomer.full_name} is already an active member of ${group.group_name}.`,
+            409,
+          );
+        }
+
+        const nextSlotRow = await pgQueryOne<{ max_slot: number }>(
+          'SELECT COALESCE(MAX(slot_number), 0) as max_slot FROM bid_members WHERE bid_group_id = $1',
+          [groupId],
+          client,
+        );
+        const slotNumber = (nextSlotRow?.max_slot ?? 0) + 1;
+
+        const newMemberId = await nextPgSequenceId('bid_members', 'id', client);
+        const membershipCode = `BDM-${String(newMemberId).padStart(4, '0')}`;
+
+        const created = await pgQueryOne(
+          `INSERT INTO bid_members (id, membership_code, bid_group_id, customer_id, slot_number, joined_date)
+           VALUES ($1, $2, $3, $4, $5, $6)
+           RETURNING *`,
+          [newMemberId, membershipCode, groupId, resolvedCustomer.id, slotNumber, d.joinedDate],
+          client,
+        );
+
+        const finalizedMonths = await pgQuery<{
+          id: number;
+          month_number: number;
+          due_date: string;
+          is_reserved: boolean | number;
+          installment_paise: number;
+        }>(`SELECT * FROM bid_month WHERE bid_group_id = $1 AND status = 'FINALIZED'`, [groupId], client);
+
+        for (const fm of finalizedMonths) {
+          await client.query(
+            `INSERT INTO member_dues (
+              bid_month_id, bid_group_id, bid_member_id, customer_id, month_number, due_date, installment_paise, amount_paid_paise, status
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
+            ON CONFLICT (bid_month_id, bid_member_id) DO NOTHING`,
+            [
+              fm.id,
+              groupId,
+              newMemberId,
+              resolvedCustomer.id,
+              fm.month_number,
+              fm.due_date,
+              fm.installment_paise,
+              fm.is_reserved ? 'COMPANY_RESERVED' : 'PENDING',
+            ],
+          );
+        }
+
+        await recordAuditLog(
+          {
+            user: req.user,
+            action: 'BID_MEMBER_ADDED',
+            entityType: 'bid_members',
+            entityId: newMemberId,
+            details: {
+              bidGroupId: groupId,
+              customerId: resolvedCustomer.id,
+              customerCode: resolvedCustomer.customer_code,
+              customerName: resolvedCustomer.full_name,
+            },
+            ipAddress: req.ip,
+          },
+          client,
+        );
+
+        const responseBody = {
+          member: created,
+          customer: resolvedCustomer,
+          group: {
+            id: group.id,
+            group_name: group.group_name,
+            group_code: group.group_code,
+          },
+        };
+        await storeIdempotentResponse(idemKey, 'BID', 201, responseBody, client);
+        return { responseBody };
+      });
+
+      if ('replay' in outcome && outcome.replay) {
+        res.status(outcome.replay.status).json(outcome.replay.body);
+        return;
       }
 
-      return newMemberId;
-    });
-
-    recordAuditLog({
-      user: req.user,
-      action: 'BID_MEMBER_ADDED',
-      entityType: 'bid_members',
-      entityId: memberId,
-      details: { bidGroupId: groupId, customerId: customer.id, customerName: customer.full_name },
-      ipAddress: req.ip,
-    });
-
-    const created = db.prepare('SELECT * FROM bid_members WHERE id = ?').get(memberId);
-    res.status(201).json({ member: created });
+      res.status(201).json(outcome.responseBody);
+    } catch (err) {
+      if (err instanceof EnrollmentValidationError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          ...(err.existingCustomers ? { existingCustomers: err.existingCustomers } : {}),
+        });
+        return;
+      }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to enroll member' });
+    }
   },
 );
 
-bidChitRouter.post('/auctions/preview', requireAuth, requirePermission('bid_chit.view'), (req, res) => {
+bidChitRouter.delete(
+  '/groups/:id',
+  requireAuth,
+  requirePermission('bid_chit.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Bid Chit group ID.' });
+      return;
+    }
+
+    const outcome = await runPgTransaction(async (client) => {
+      const group = await pgQueryOne<{ id: number; group_code: string; group_name: string }>(
+        'SELECT id, group_code, group_name FROM bid_group WHERE id = $1 FOR UPDATE',
+        [id],
+        client,
+      );
+      if (!group) {
+        return { errorStatus: 404, error: 'Bid Chit group not found.' };
+      }
+
+      const deps = await pgQueryOne<{ mem_cnt: number; finalized_cnt: number; pay_cnt: number }>(
+        `SELECT
+          (SELECT COUNT(*) FROM bid_members WHERE bid_group_id = $1) AS mem_cnt,
+          (SELECT COUNT(*) FROM bid_month WHERE bid_group_id = $1 AND status = 'FINALIZED') AS finalized_cnt,
+          (SELECT COUNT(*) FROM payments p JOIN bid_members bm ON bm.id = p.bid_member_id WHERE bm.bid_group_id = $1) AS pay_cnt`,
+        [id],
+        client,
+      );
+      if ((deps?.mem_cnt ?? 0) > 0 || (deps?.finalized_cnt ?? 0) > 0 || (deps?.pay_cnt ?? 0) > 0) {
+        return {
+          errorStatus: 409,
+          error: `Cannot delete Bid Chit group ${group.group_name} because ${deps?.mem_cnt ?? 0} member(s), ${deps?.finalized_cnt ?? 0} finalized auction(s), and ${deps?.pay_cnt ?? 0} payment(s) exist.`,
+        };
+      }
+
+      await client.query('DELETE FROM bid_month WHERE bid_group_id = $1', [id]);
+      await client.query('DELETE FROM bid_group WHERE id = $1', [id]);
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'BID_GROUP_DELETED',
+          entityType: 'bid_group',
+          entityId: id,
+          details: { groupCode: group.group_code, groupName: group.group_name },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+      return { deleted: true, group };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
+    res.json({ ok: true, deletedGroup: outcome.group });
+  },
+);
+
+bidChitRouter.delete(
+  '/members/:memberId',
+  requireAuth,
+  requirePermission('bid_chit.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const memberId = Number(req.params.memberId);
+    if (!Number.isSafeInteger(memberId) || memberId <= 0) {
+      res.status(400).json({ error: 'Invalid Bid Chit member ID.' });
+      return;
+    }
+
+    const outcome = await runPgTransaction(async (client) => {
+      const member = await pgQueryOne<{
+        id: number;
+        membership_code: string;
+        bid_group_id: number;
+        has_won: boolean | number;
+      }>('SELECT id, membership_code, bid_group_id, has_won FROM bid_members WHERE id = $1 FOR UPDATE', [memberId], client);
+
+      if (!member) {
+        return { errorStatus: 404, error: 'Bid Chit member not found.' };
+      }
+      if (member.has_won) {
+        return {
+          errorStatus: 409,
+          error: `Cannot remove member ${member.membership_code} because they have already won an auction in this group.`,
+        };
+      }
+
+      const deps = await pgQueryOne<{ pay_cnt: number; win_cnt: number }>(
+        `SELECT
+          (SELECT COUNT(*) FROM payments WHERE bid_member_id = $1) AS pay_cnt,
+          (SELECT COUNT(*) FROM bid_month WHERE winner_member_id = $1) AS win_cnt`,
+        [memberId],
+        client,
+      );
+      if ((deps?.pay_cnt ?? 0) > 0 || (deps?.win_cnt ?? 0) > 0) {
+        return {
+          errorStatus: 409,
+          error: `Cannot remove member ${member.membership_code} because linked payments or auction records exist.`,
+        };
+      }
+
+      await client.query('DELETE FROM member_dues WHERE bid_member_id = $1', [memberId]);
+      await client.query('DELETE FROM bid_members WHERE id = $1', [memberId]);
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'BID_MEMBER_DELETED',
+          entityType: 'bid_members',
+          entityId: memberId,
+          details: { membershipCode: member.membership_code, bidGroupId: member.bid_group_id },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+      return { deleted: true, member };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
+    res.json({ ok: true, deletedMember: outcome.member });
+  },
+);
+
+bidChitRouter.post('/auctions/preview', requireAuth, requirePermission('bid_chit.view'), async (req, res) => {
   const schema = z.object({
     bidGroupId: z.number().int().positive(),
     monthNumber: z.number().int().min(1),
@@ -350,27 +734,35 @@ bidChitRouter.post('/auctions/preview', requireAuth, requirePermission('bid_chit
     return;
   }
 
-  const group = db.prepare('SELECT * FROM bid_group WHERE id = ?').get(parsed.data.bidGroupId) as
-    | {
-        id: number;
-        scheme_id: number;
-        member_count: number;
-        rounding_policy: RoundingPolicy;
-        max_bid_bps: number;
-      }
-    | undefined;
+  const group = await pgQueryOne<{
+    id: number;
+    scheme_id: number;
+    member_count: number;
+    rounding_policy: RoundingPolicy;
+    max_bid_bps: number;
+  }>('SELECT * FROM bid_group WHERE id = $1', [parsed.data.bidGroupId]);
   if (!group) {
     res.status(404).json({ error: 'Bid group not found' });
     return;
   }
 
   try {
-    const scheme = loadBidSchemeById(group.scheme_id);
-    const stdSchedule = loadStandardSchedule(scheme.id);
+    const scheme = await loadBidSchemeById(group.scheme_id);
+    const stdSchedule = await loadStandardSchedule(scheme.id);
+    const live =
+      scheme.bidMethod === 'LIVE_AUCTION' &&
+      parsed.data.monthNumber !== 2 &&
+      parsed.data.monthNumber !== scheme.durationMonths;
+    const countRow = await pgQueryOne<{ n: number }>(
+      `SELECT COUNT(*) as n FROM bid_members WHERE bid_group_id = $1 AND status = 'ACTIVE'`,
+      [group.id],
+    );
+    const activeCount = countRow?.n ?? 0;
+    if (live && !activeCount) throw new Error('Add a customer before entering a bid.');
     const result = calculateBidMonth({
       scheme,
       monthNumber: parsed.data.monthNumber,
-      memberCount: group.member_count,
+      memberCount: live ? activeCount : group.member_count,
       bidAmountPaise: parsed.data.bidAmountPaise,
       roundingPolicy: group.rounding_policy,
       maxBidBps: group.max_bid_bps,
@@ -383,14 +775,92 @@ bidChitRouter.post('/auctions/preview', requireAuth, requirePermission('bid_chit
 });
 
 bidChitRouter.post(
-  '/auctions/finalize',
+  '/auctions/schedule',
   requireAuth,
   requirePermission('bid_chit.auction'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        bidGroupId: z.number().int().positive(),
+        monthNumber: z.number().int().positive(),
+        auctionDate: z.iso.date(),
+        auctionTime: z.iso.time({ precision: -1 }).nullable().optional(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Choose a valid auction date and time.' });
+      return;
+    }
+    const { bidGroupId, monthNumber, auctionDate, auctionTime } = parsed.data;
+    const month = await pgQueryOne<{
+      id: number;
+      status: string;
+      is_reserved: boolean | number;
+      bid_method: string;
+      start_date: string;
+    }>(
+      `SELECT m.id, m.status, m.is_reserved, s.bid_method, g.start_date
+       FROM bid_month m JOIN bid_group g ON g.id = m.bid_group_id
+       JOIN bid_scheme s ON s.id = g.scheme_id WHERE g.id = $1 AND m.month_number = $2`,
+      [bidGroupId, monthNumber],
+    );
+    if (!month || month.is_reserved || month.bid_method !== 'LIVE_AUCTION') {
+      res.status(400).json({ error: 'Only live auction months can be scheduled.' });
+      return;
+    }
+    const now = businessNow();
+    if (
+      auctionDate < month.start_date ||
+      auctionDate < now.date ||
+      (auctionDate === now.date && auctionTime && auctionTime < now.time)
+    ) {
+      res.status(400).json({ error: 'Choose a current or future time on or after the group start date.' });
+      return;
+    }
+    const result = await pgExecute(
+      `UPDATE bid_month SET auction_date = $1, auction_time = $2, updated_at = NOW()
+       WHERE id = $3 AND status != 'FINALIZED'`,
+      [auctionDate, auctionTime ?? null, month.id],
+    );
+    if (!result.rowCount) {
+      res.status(409).json({ error: 'Finalized months are locked.' });
+      return;
+    }
+    await recordAuditLog({
+      user: req.user,
+      action: 'BID_AUCTION_SCHEDULED',
+      entityType: 'bid_month',
+      entityId: month.id,
+      details: parsed.data,
+      ipAddress: req.ip,
+    });
+    res.json({ auctionDate, auctionTime: auctionTime ?? null });
+  },
+);
+
+bidChitRouter.get('/auctions/calendar', requireAuth, requirePermission('bid_chit.view'), async (_req, res) => {
+  const auctions = await pgQuery(
+    `SELECT m.id, m.bid_group_id, g.group_name, m.month_number, m.auction_date,
+            m.auction_time, m.status
+     FROM bid_month m
+     JOIN bid_group g ON g.id = m.bid_group_id
+     JOIN bid_scheme s ON s.id = g.scheme_id
+     WHERE s.bid_method = 'LIVE_AUCTION' AND m.is_reserved = FALSE AND m.auction_date IS NOT NULL
+     ORDER BY m.auction_date, m.auction_time, m.id`,
+  );
+  res.json({ auctions });
+});
+
+bidChitRouter.post(
+  ['/auctions/finalize', '/months/process'],
+  requireAuth,
+  requirePermission('bid_chit.auction'),
+  async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
       bidGroupId: z.number().int().positive(),
       monthNumber: z.number().int().min(1),
-      auctionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      auctionDate: z.iso.date().optional(),
+      expectedMemberCount: z.number().int().positive().optional(),
       winnerMemberId: z.number().int().positive().nullable().optional(),
       bidAmountPaise: z.number().int().nonnegative().nullable().optional(),
     });
@@ -401,95 +871,162 @@ bidChitRouter.post(
     }
 
     const d = parsed.data;
-    const group = db.prepare('SELECT * FROM bid_group WHERE id = ?').get(d.bidGroupId) as
-      | {
-          id: number;
-          group_name: string;
-          scheme_id: number;
-          member_count: number;
-          rounding_policy: RoundingPolicy;
-          winner_receives_dividend: number;
-          allow_duplicate_winners: number;
-          max_bid_bps: number;
-        }
-      | undefined;
-    if (!group) {
-      res.status(404).json({ error: 'Bid group not found' });
-      return;
-    }
+    const now = businessNow();
 
-    const scheme = loadBidSchemeById(group.scheme_id);
-    const stdSchedule = loadStandardSchedule(scheme.id);
+    const outcome = await runPgTransaction(async (client) => {
+      const group = await pgQueryOne<{
+        id: number;
+        group_name: string;
+        scheme_id: number;
+        member_count: number;
+        rounding_policy: RoundingPolicy;
+        winner_receives_dividend: boolean | number;
+        allow_duplicate_winners: boolean | number;
+        max_bid_bps: number;
+      }>('SELECT * FROM bid_group WHERE id = $1 FOR UPDATE', [d.bidGroupId], client);
 
-    const monthRecord = db
-      .prepare('SELECT * FROM bid_month WHERE bid_group_id = ? AND month_number = ?')
-      .get(group.id, d.monthNumber) as
-      | { id: number; due_date: string; status: string }
-      | undefined;
-
-    if (!monthRecord) {
-      res.status(404).json({ error: `Month ${d.monthNumber} record not found in this group.` });
-      return;
-    }
-    if (monthRecord.status === 'FINALIZED') {
-      res.status(409).json({
-        error: `Month ${d.monthNumber} has already been finalized. Use controlled reversal if correction is required.`,
-      });
-      return;
-    }
-
-    let calc;
-    try {
-      calc = calculateBidMonth({
-        scheme,
-        monthNumber: d.monthNumber,
-        memberCount: group.member_count,
-        bidAmountPaise: d.bidAmountPaise,
-        roundingPolicy: group.rounding_policy,
-        maxBidBps: group.max_bid_bps,
-        standardSchedule: stdSchedule,
-      });
-    } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Bid calculation failed' });
-      return;
-    }
-
-    let winnerMember: { id: number; customer_id: number; has_won: number; customer_name: string } | undefined;
-
-    if (!calc.isReserved) {
-      if (scheme.bidMethod === 'LIVE_AUCTION' && !d.winnerMemberId) {
-        res.status(400).json({ error: 'Winning member selection is required for live auctions.' });
-        return;
+      if (!group) {
+        return { errorStatus: 404, error: 'Bid group not found' };
       }
 
-      if (d.winnerMemberId) {
-        winnerMember = db
-          .prepare(
+      const scheme = await loadBidSchemeById(group.scheme_id, client);
+      const stdSchedule = await loadStandardSchedule(scheme.id, client);
+
+      const monthRecord = await pgQueryOne<{
+        id: number;
+        due_date: string;
+        status: string;
+        winner_member_id: number | null;
+        auction_date: string | null;
+        auction_time: string | null;
+      }>(
+        'SELECT * FROM bid_month WHERE bid_group_id = $1 AND month_number = $2 FOR UPDATE',
+        [group.id, d.monthNumber],
+        client,
+      );
+
+      if (!monthRecord) {
+        return {
+          errorStatus: 404,
+          error: `Month ${d.monthNumber} record not found in this group.`,
+        };
+      }
+      if (monthRecord.status === 'FINALIZED') {
+        return {
+          errorStatus: 409,
+          error: `Month ${d.monthNumber} has already been finalized. Use controlled reversal if correction is required.`,
+        };
+      }
+
+      const reserved = d.monthNumber === 2 || d.monthNumber === scheme.durationMonths;
+      const live = !reserved && scheme.bidMethod === 'LIVE_AUCTION';
+      const auctionDate = live ? (monthRecord.auction_date ?? d.auctionDate ?? null) : null;
+
+      if (live && (req.path === '/months/process' || !auctionDate)) {
+        return { errorStatus: 400, error: 'Enter the live auction date and result.' };
+      }
+      if (live && monthRecord.auction_date && d.auctionDate && monthRecord.auction_date !== d.auctionDate) {
+        return {
+          errorStatus: 409,
+          error: 'The saved date differs. Refresh or reschedule the auction first.',
+        };
+      }
+      if (
+        auctionDate &&
+        (auctionDate > now.date ||
+          (auctionDate === now.date && monthRecord.auction_time && monthRecord.auction_time > now.time))
+      ) {
+        return { errorStatus: 400, error: 'Wait until the scheduled auction time.' };
+      }
+      if (!live && (d.bidAmountPaise != null || (reserved && d.winnerMemberId != null))) {
+        return {
+          errorStatus: 400,
+          error: 'This month uses automatic dues. Do not enter a bid or a reserved-month winner.',
+        };
+      }
+
+      const activeMembers = await pgQuery<{ id: number; customer_id: number }>(
+        `SELECT id, customer_id FROM bid_members WHERE bid_group_id = $1 AND status = 'ACTIVE'`,
+        [group.id],
+        client,
+      );
+
+      if (live && d.expectedMemberCount != null && d.expectedMemberCount !== activeMembers.length) {
+        return {
+          errorStatus: 409,
+          error: 'Group membership changed. Reopen the calculator before confirming.',
+        };
+      }
+      if (live && !activeMembers.length) {
+        return { errorStatus: 400, error: 'Add a customer before entering a bid.' };
+      }
+
+      let calc;
+      try {
+        calc = calculateBidMonth({
+          scheme,
+          monthNumber: d.monthNumber,
+          memberCount: live ? activeMembers.length : group.member_count,
+          bidAmountPaise: d.bidAmountPaise,
+          roundingPolicy: group.rounding_policy,
+          maxBidBps: group.max_bid_bps,
+          standardSchedule: stdSchedule,
+        });
+      } catch (err) {
+        return {
+          errorStatus: 400,
+          error: err instanceof Error ? err.message : 'Bid calculation failed',
+        };
+      }
+
+      let winnerMember:
+        | { id: number; customer_id: number; has_won: boolean | number; customer_name: string }
+        | undefined;
+      const requestedWinnerMemberId = d.winnerMemberId ?? monthRecord.winner_member_id ?? null;
+
+      if (!calc.isReserved) {
+        if (scheme.bidMethod === 'LIVE_AUCTION' && !requestedWinnerMemberId) {
+          return {
+            errorStatus: 400,
+            error: 'Winning member selection is required for live auctions.',
+          };
+        }
+
+        if (requestedWinnerMemberId) {
+          winnerMember = await pgQueryOne<{
+            id: number;
+            customer_id: number;
+            has_won: boolean | number;
+            customer_name: string;
+          }>(
             `SELECT bm.id, bm.customer_id, bm.has_won, c.full_name as customer_name
              FROM bid_members bm
              JOIN customers c ON c.id = bm.customer_id
-             WHERE bm.id = ? AND bm.bid_group_id = ? AND bm.status = 'ACTIVE'`,
-          )
-          .get(d.winnerMemberId, group.id) as typeof winnerMember;
+             WHERE bm.id = $1 AND bm.bid_group_id = $2 AND bm.status = 'ACTIVE'
+             FOR UPDATE OF bm`,
+            [requestedWinnerMemberId, group.id],
+            client,
+          );
 
-        if (!winnerMember) {
-          res.status(404).json({ error: 'Selected winner is not an active member of this group.' });
-          return;
-        }
-        if (winnerMember.has_won && !group.allow_duplicate_winners) {
-          res.status(409).json({
-            error: `${winnerMember.customer_name} has already won a previous auction in this group.`,
-          });
-          return;
+          if (!winnerMember) {
+            return {
+              errorStatus: 404,
+              error: 'Selected winner is not an active member of this group.',
+            };
+          }
+          if (
+            winnerMember.id !== monthRecord.winner_member_id &&
+            winnerMember.has_won &&
+            !group.allow_duplicate_winners
+          ) {
+            return {
+              errorStatus: 409,
+              error: `${winnerMember.customer_name} has already won a previous auction in this group.`,
+            };
+          }
         }
       }
-    }
 
-    const activeMembers = db
-      .prepare(`SELECT id, customer_id FROM bid_members WHERE bid_group_id = ? AND status = 'ACTIVE'`)
-      .all(group.id) as Array<{ id: number; customer_id: number }>;
-
-    runInTransaction(() => {
       const snapshot = {
         ...calc,
         groupConfig: {
@@ -502,100 +1039,138 @@ bidChitRouter.post(
         winnerMemberId: winnerMember?.id ?? null,
         winnerCustomerId: winnerMember?.customer_id ?? null,
         winnerCustomerName: winnerMember?.customer_name ?? null,
-        auctionDate: d.auctionDate,
+        auctionDate,
+        auctionTime: live ? monthRecord.auction_time : null,
         finalizedAt: new Date().toISOString(),
       };
 
-      db.prepare(
+      const updated = await pgQueryOne<Record<string, unknown>>(
         `UPDATE bid_month
-         SET auction_date = ?, is_reserved = ?, winner_member_id = ?, winner_customer_id = ?,
-             applied_bid_paise = ?, payout_paise = ?, commission_paise = ?,
-             dividend_pool_paise = ?, individual_dividend_paise = ?, installment_paise = ?,
-             status = 'FINALIZED', snapshot_json = ?, finalized_by = ?, finalized_at = datetime('now'),
-             updated_at = datetime('now')
-         WHERE id = ?`,
-      ).run(
-        d.auctionDate,
-        calc.isReserved ? 1 : 0,
-        winnerMember?.id ?? null,
-        winnerMember?.customer_id ?? null,
-        calc.appliedBidPaise,
-        calc.payoutPaise,
-        calc.commissionPaise,
-        calc.dividendPoolPaise,
-        calc.individualDividendPaise,
-        calc.installmentPaise,
-        JSON.stringify(snapshot),
-        getActorUserId(req.user),
-        monthRecord.id,
+         SET auction_date = $1, is_reserved = $2, winner_member_id = $3, winner_customer_id = $4,
+             applied_bid_paise = $5, payout_paise = $6, commission_paise = $7,
+             dividend_pool_paise = $8, individual_dividend_paise = $9, installment_paise = $10,
+             status = 'FINALIZED', snapshot_json = $11::jsonb, finalized_by = $12, finalized_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $13
+         RETURNING *`,
+        [
+          auctionDate,
+          Boolean(calc.isReserved),
+          winnerMember?.id ?? null,
+          winnerMember?.customer_id ?? null,
+          calc.appliedBidPaise,
+          calc.payoutPaise,
+          calc.commissionPaise,
+          calc.dividendPoolPaise,
+          calc.individualDividendPaise,
+          calc.installmentPaise,
+          JSON.stringify(snapshot),
+          getActorUserId(req.user),
+          monthRecord.id,
+        ],
+        client,
       );
 
-      if (winnerMember) {
-        db.prepare(
-          `UPDATE bid_members SET has_won = 1, won_month = ?, updated_at = datetime('now') WHERE id = ?`,
-        ).run(d.monthNumber, winnerMember.id);
+      if (monthRecord.winner_member_id && monthRecord.winner_member_id !== winnerMember?.id) {
+        const otherWin = await pgQueryOne<{ month_number: number }>(
+          `SELECT month_number FROM bid_month
+           WHERE bid_group_id = $1 AND winner_member_id = $2 AND id != $3
+           ORDER BY month_number ASC LIMIT 1`,
+          [group.id, monthRecord.winner_member_id, monthRecord.id],
+          client,
+        );
+        if (otherWin) {
+          await client.query(
+            `UPDATE bid_members SET has_won = TRUE, won_month = $1, updated_at = NOW() WHERE id = $2`,
+            [otherWin.month_number, monthRecord.winner_member_id],
+          );
+        } else {
+          await client.query(
+            `UPDATE bid_members SET has_won = FALSE, won_month = NULL, updated_at = NOW() WHERE id = $1`,
+            [monthRecord.winner_member_id],
+          );
+        }
       }
 
-      // Generate or update member_dues for every active member
-      const upsertDue = db.prepare(`
-        INSERT INTO member_dues (
-          bid_month_id, bid_group_id, bid_member_id, customer_id, month_number, due_date, installment_paise, amount_paid_paise, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
-        ON CONFLICT(bid_month_id, bid_member_id) DO UPDATE SET
-          installment_paise = excluded.installment_paise,
-          status = excluded.status,
-          updated_at = datetime('now')
-      `);
+      if (winnerMember) {
+        await client.query(
+          `UPDATE bid_members SET has_won = TRUE, won_month = $1, updated_at = NOW() WHERE id = $2`,
+          [d.monthNumber, winnerMember.id],
+        );
+      }
 
       for (const m of activeMembers) {
-        // Configurable client rule: does the winner receive dividend reduction in winning month?
         const memberInstallment =
           !calc.isReserved && winnerMember && m.id === winnerMember.id && !group.winner_receives_dividend
             ? scheme.baseInstallmentPaise
             : calc.installmentPaise;
 
-        upsertDue.run(
-          monthRecord.id,
-          group.id,
-          m.id,
-          m.customer_id,
-          d.monthNumber,
-          monthRecord.due_date,
-          memberInstallment,
-          calc.isReserved ? 'COMPANY_RESERVED' : 'PENDING',
+        await client.query(
+          `INSERT INTO member_dues (
+            bid_month_id, bid_group_id, bid_member_id, customer_id, month_number, due_date, installment_paise, amount_paid_paise, status
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8)
+          ON CONFLICT (bid_month_id, bid_member_id) DO UPDATE SET
+            installment_paise = EXCLUDED.installment_paise,
+            status = EXCLUDED.status,
+            updated_at = NOW()`,
+          [
+            monthRecord.id,
+            group.id,
+            m.id,
+            m.customer_id,
+            d.monthNumber,
+            monthRecord.due_date,
+            memberInstallment,
+            calc.isReserved ? 'COMPANY_RESERVED' : 'PENDING',
+          ],
         );
       }
 
-      db.prepare(
+      await client.query(
         `INSERT INTO notifications (type, title, message, severity, related_entity_type, related_entity_id)
-         VALUES ('AUCTION_REMINDER', ?, ?, 'INFO', 'bid_month', ?)`,
-      ).run(
-        `${group.group_name} — Month ${d.monthNumber} Finalized`,
-        calc.isReserved
-          ? `Company-reserved month finalized. Full base installment ₹${calc.installmentPaise / 100} generated for ${activeMembers.length} members.`
-          : `Finalized with bid ₹${calc.appliedBidPaise / 100}. Installment set to ₹${calc.installmentPaise / 100}.`,
-        monthRecord.id,
+         VALUES ('AUCTION_REMINDER', $1, $2, 'INFO', 'bid_month', $3)`,
+        [
+          `${group.group_name} — Month ${d.monthNumber} Finalized`,
+          calc.isReserved
+            ? `Company-reserved month finalized. Full base installment ₹${calc.installmentPaise / 100} generated for ${activeMembers.length} members.`
+            : `Finalized with bid ₹${calc.appliedBidPaise / 100}. Installment set to ₹${calc.installmentPaise / 100}.`,
+          monthRecord.id,
+        ],
       );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'BID_MONTH_FINALIZED',
+          entityType: 'bid_month',
+          entityId: monthRecord.id,
+          details: {
+            bidGroupId: group.id,
+            monthNumber: d.monthNumber,
+            isReserved: calc.isReserved,
+            appliedBidPaise: calc.appliedBidPaise,
+            installmentPaise: calc.installmentPaise,
+            winnerMemberId: winnerMember?.id ?? null,
+          },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return {
+        bidMonth: updated
+          ? { ...updated, snapshot_json: toJsonString(updated.snapshot_json, '{}') }
+          : updated,
+        calculation: calc,
+      };
     });
 
-    recordAuditLog({
-      user: req.user,
-      action: 'BID_MONTH_FINALIZED',
-      entityType: 'bid_month',
-      entityId: monthRecord.id,
-      details: {
-        bidGroupId: group.id,
-        monthNumber: d.monthNumber,
-        isReserved: calc.isReserved,
-        appliedBidPaise: calc.appliedBidPaise,
-        installmentPaise: calc.installmentPaise,
-        winnerMemberId: winnerMember?.id ?? null,
-      },
-      ipAddress: req.ip,
-    });
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
 
-    const updated = db.prepare('SELECT * FROM bid_month WHERE id = ?').get(monthRecord.id);
-    res.json({ bidMonth: updated, calculation: calc });
+    res.json({ bidMonth: outcome.bidMonth, calculation: outcome.calculation });
   },
 );
 
@@ -603,7 +1178,7 @@ bidChitRouter.post(
   '/auctions/:bidMonthId/reverse',
   requireAuth,
   requirePermission('payments.reverse'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const bidMonthId = Number(req.params.bidMonthId);
     const schema = z.object({ reason: z.string().min(5).max(500) });
     const parsed = schema.safeParse(req.body);
@@ -612,64 +1187,248 @@ bidChitRouter.post(
       return;
     }
 
-    const month = db.prepare('SELECT * FROM bid_month WHERE id = ?').get(bidMonthId) as
-      | { id: number; bid_group_id: number; month_number: number; winner_member_id: number | null; status: string }
-      | undefined;
+    const outcome = await runPgTransaction(async (client) => {
+      const month = await pgQueryOne<{
+        id: number;
+        bid_group_id: number;
+        month_number: number;
+        winner_member_id: number | null;
+        status: string;
+      }>('SELECT * FROM bid_month WHERE id = $1 FOR UPDATE', [bidMonthId], client);
 
-    if (!month) {
-      res.status(404).json({ error: 'Bid month record not found' });
-      return;
-    }
-    if (month.status !== 'FINALIZED') {
-      res.status(400).json({ error: 'Only finalized bid months can be reversed.' });
-      return;
-    }
+      if (!month) {
+        return { errorStatus: 404, error: 'Bid month record not found' };
+      }
+      if (month.status !== 'FINALIZED') {
+        return { errorStatus: 400, error: 'Only finalized bid months can be reversed.' };
+      }
 
-    const paidCount = (
-      db
-        .prepare(`SELECT COUNT(*) as cnt FROM member_dues WHERE bid_month_id = ? AND amount_paid_paise > 0`)
-        .get(bidMonthId) as { cnt: number }
-    ).cnt;
-    if (paidCount > 0) {
-      res.status(409).json({
-        error: 'Cannot reverse this auction because member payments have already been recorded. Reverse those payments first.',
-      });
-      return;
-    }
+      const paidRow = await pgQueryOne<{ cnt: number }>(
+        `SELECT COUNT(*) as cnt FROM member_dues WHERE bid_month_id = $1 AND amount_paid_paise > 0`,
+        [bidMonthId],
+        client,
+      );
+      if ((paidRow?.cnt ?? 0) > 0) {
+        return {
+          errorStatus: 409,
+          error: 'Cannot reverse this auction because member payments have already been recorded. Reverse those payments first.',
+        };
+      }
 
-    const payoutExists = db.prepare(`SELECT id FROM payouts WHERE bid_month_id = ? AND status = 'PAID'`).get(bidMonthId);
-    if (payoutExists) {
-      res.status(409).json({ error: 'Cannot reverse because winner payout has already been disbursed.' });
-      return;
-    }
+      const payoutExists = await pgQueryOne<{ id: number }>(
+        `SELECT id FROM payouts WHERE bid_month_id = $1 AND status = 'PAID'`,
+        [bidMonthId],
+        client,
+      );
+      if (payoutExists) {
+        return {
+          errorStatus: 409,
+          error: 'Cannot reverse because winner payout has already been disbursed.',
+        };
+      }
 
-    runInTransaction(() => {
-      db.prepare('DELETE FROM member_dues WHERE bid_month_id = ?').run(bidMonthId);
+      await client.query('DELETE FROM member_dues WHERE bid_month_id = $1', [bidMonthId]);
       if (month.winner_member_id) {
-        db.prepare(`UPDATE bid_members SET has_won = 0, won_month = NULL WHERE id = ?`).run(
-          month.winner_member_id,
+        await client.query(
+          `UPDATE bid_members SET has_won = FALSE, won_month = NULL, updated_at = NOW() WHERE id = $1`,
+          [month.winner_member_id],
         );
       }
-      db.prepare(
+      await client.query(
         `UPDATE bid_month
          SET status = 'PENDING', winner_member_id = NULL, winner_customer_id = NULL,
              applied_bid_paise = 0, payout_paise = 0, commission_paise = 0,
              dividend_pool_paise = 0, individual_dividend_paise = 0,
-             snapshot_json = '{}', finalized_by = NULL, finalized_at = NULL, updated_at = datetime('now')
-         WHERE id = ?`,
-      ).run(bidMonthId);
+             snapshot_json = '{}'::jsonb, finalized_by = NULL, finalized_at = NULL, updated_at = NOW()
+         WHERE id = $1`,
+        [bidMonthId],
+      );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'BID_MONTH_REVERSED',
+          entityType: 'bid_month',
+          entityId: bidMonthId,
+          details: { reason: parsed.data.reason, monthNumber: month.month_number },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { ok: true };
     });
 
-    recordAuditLog({
-      user: req.user,
-      action: 'BID_MONTH_REVERSED',
-      entityType: 'bid_month',
-      entityId: bidMonthId,
-      details: { reason: parsed.data.reason, monthNumber: month.month_number },
-      ipAddress: req.ip,
-    });
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
 
     res.json({ ok: true });
+  },
+);
+
+bidChitRouter.patch(
+  '/months/:monthId/winner',
+  requireAuth,
+  requirePermission('bid_chit.auction'),
+  async (req: AuthenticatedRequest, res) => {
+    const monthId = Number(req.params.monthId);
+    const parsed = z
+      .object({
+        winnerMemberId: z.number().int().positive(),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please select a valid winning member.' });
+      return;
+    }
+
+    const outcome = await runPgTransaction(async (client) => {
+      const month = await pgQueryOne<{
+        id: number;
+        bid_group_id: number;
+        month_number: number;
+        is_reserved: boolean | number;
+        winner_member_id: number | null;
+        allow_duplicate_winners: boolean | number;
+      }>(
+        `SELECT bmo.id, bmo.bid_group_id, bmo.month_number, bmo.is_reserved, bmo.winner_member_id,
+                bg.allow_duplicate_winners
+         FROM bid_month bmo
+         JOIN bid_group bg ON bg.id = bmo.bid_group_id
+         WHERE bmo.id = $1
+         FOR UPDATE OF bmo`,
+        [monthId],
+        client,
+      );
+
+      if (!month) {
+        return { errorStatus: 404, error: 'Bid month record not found.' };
+      }
+      if (month.is_reserved) {
+        return {
+          errorStatus: 400,
+          error: 'Company Reserved months cannot have an ordinary customer winner.',
+        };
+      }
+
+      const payoutExists = await pgQueryOne<{ id: number }>(
+        `SELECT id FROM payouts WHERE bid_month_id = $1 AND status = 'PAID'`,
+        [monthId],
+        client,
+      );
+      if (payoutExists) {
+        return {
+          errorStatus: 409,
+          error: 'Winner cannot be changed after payout has already been disbursed for this month.',
+        };
+      }
+
+      const member = await pgQueryOne<{
+        id: number;
+        customer_id: number;
+        has_won: boolean | number;
+        won_month: number | null;
+        customer_name: string;
+        customer_code: string;
+        customer_mobile: string;
+      }>(
+        `SELECT bm.id, bm.customer_id, bm.has_won, bm.won_month,
+                c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile
+         FROM bid_members bm
+         JOIN customers c ON c.id = bm.customer_id
+         WHERE bm.id = $1 AND bm.bid_group_id = $2 AND bm.status = 'ACTIVE'
+         FOR UPDATE OF bm`,
+        [parsed.data.winnerMemberId, month.bid_group_id],
+        client,
+      );
+
+      if (!member) {
+        return {
+          errorStatus: 404,
+          error: 'Selected customer is not an active member of this Bid Chit group.',
+        };
+      }
+
+      if (member.id !== month.winner_member_id && !month.allow_duplicate_winners && member.has_won) {
+        return {
+          errorStatus: 409,
+          error: `${member.customer_name} has already won Month ${member.won_month} in this group.`,
+        };
+      }
+
+      if (month.winner_member_id && month.winner_member_id !== member.id) {
+        const otherWins = await pgQueryOne<{ month_number: number }>(
+          `SELECT month_number FROM bid_month
+           WHERE bid_group_id = $1 AND winner_member_id = $2 AND id != $3
+           ORDER BY month_number ASC LIMIT 1`,
+          [month.bid_group_id, month.winner_member_id, month.id],
+          client,
+        );
+        if (otherWins) {
+          await client.query(
+            `UPDATE bid_members SET has_won = TRUE, won_month = $1, updated_at = NOW() WHERE id = $2`,
+            [otherWins.month_number, month.winner_member_id],
+          );
+        } else {
+          await client.query(
+            `UPDATE bid_members SET has_won = FALSE, won_month = NULL, updated_at = NOW() WHERE id = $1`,
+            [month.winner_member_id],
+          );
+        }
+      }
+
+      await client.query(
+        `UPDATE bid_month
+         SET winner_member_id = $1, winner_customer_id = $2, updated_at = NOW()
+         WHERE id = $3`,
+        [member.id, member.customer_id, month.id],
+      );
+
+      await client.query(
+        `UPDATE bid_members
+         SET has_won = TRUE, won_month = $1, updated_at = NOW()
+         WHERE id = $2`,
+        [month.month_number, member.id],
+      );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'BID_MONTH_WINNER_SELECTED',
+          entityType: 'bid_month',
+          entityId: month.id,
+          details: {
+            bidGroupId: month.bid_group_id,
+            monthNumber: month.month_number,
+            winnerMemberId: member.id,
+            winnerCustomerId: member.customer_id,
+            previousWinnerMemberId: month.winner_member_id,
+          },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return {
+        winner: {
+          winner_member_id: member.id,
+          winner_customer_id: member.customer_id,
+          winner_customer_name: member.customer_name,
+          winner_customer_code: member.customer_code,
+          winner_customer_mobile: member.customer_mobile,
+          month_number: month.month_number,
+        },
+      };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({ winner: outcome.winner });
   },
 );
 
@@ -677,7 +1436,7 @@ bidChitRouter.post(
   '/auctions/:bidMonthId/payout',
   requireAuth,
   requirePermission('payouts.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const bidMonthId = Number(req.params.bidMonthId);
     const schema = z.object({
       payoutDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -691,58 +1450,69 @@ bidChitRouter.post(
       return;
     }
 
-    const month = db.prepare('SELECT * FROM bid_month WHERE id = ?').get(bidMonthId) as
-      | {
-          id: number;
-          month_number: number;
-          is_reserved: number;
-          winner_customer_id: number | null;
-          payout_paise: number;
-          status: string;
-        }
-      | undefined;
-
-    if (!month) {
-      res.status(404).json({ error: 'Bid month not found' });
-      return;
-    }
-    if (month.status !== 'FINALIZED' || month.is_reserved || !month.winner_customer_id || month.payout_paise <= 0) {
-      res.status(400).json({ error: 'Payout is only available for finalized non-reserved months with a winner.' });
-      return;
-    }
-
-    const existing = db.prepare('SELECT id FROM payouts WHERE bid_month_id = ?').get(bidMonthId);
-    if (existing) {
-      res.status(409).json({ error: 'Winner payout has already been recorded for this month.' });
-      return;
-    }
-    const kycPayoutPolicy = db
-      .prepare('SELECT kyc_require_before_payout FROM company_settings LIMIT 1')
-      .get() as { kyc_require_before_payout?: number } | undefined;
-    if (kycPayoutPolicy?.kyc_require_before_payout) {
-      const custKyc = db.prepare('SELECT kyc_status FROM customers WHERE id = ?').get(month.winner_customer_id) as { kyc_status: string };
-      if (custKyc.kyc_status !== 'VERIFIED') {
-        res.status(403).json({
-          error: `Customer KYC must be VERIFIED before payout disbursement (current: ${custKyc.kyc_status}).`,
-        });
-        return;
-      }
-    }
-
     const d = parsed.data;
-    const payoutId = runInTransaction(() => {
-      const maxRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM payouts').get() as {
-        maxId: number;
-      };
-      const payoutCode = `PAYOUT-BD-${String(maxRow.maxId + 1).padStart(5, '0')}`;
-      const insert = db
-        .prepare(
-          `INSERT INTO payouts (
-            payout_code, chit_category, customer_id, bid_month_id, month_number,
-            payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by
-          ) VALUES (?, 'BID', ?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?)`,
-        )
-        .run(
+    const outcome = await runPgTransaction(async (client) => {
+      const month = await pgQueryOne<{
+        id: number;
+        month_number: number;
+        is_reserved: boolean | number;
+        winner_customer_id: number | null;
+        payout_paise: number;
+        status: string;
+      }>('SELECT * FROM bid_month WHERE id = $1 FOR UPDATE', [bidMonthId], client);
+
+      if (!month) {
+        return { errorStatus: 404, error: 'Bid month not found' };
+      }
+      if (month.status !== 'FINALIZED' || month.is_reserved || !month.winner_customer_id || month.payout_paise <= 0) {
+        return {
+          errorStatus: 400,
+          error: 'Payout is only available for finalized non-reserved months with a winner.',
+        };
+      }
+
+      const existing = await pgQueryOne<{ id: number }>(
+        'SELECT id FROM payouts WHERE bid_month_id = $1',
+        [bidMonthId],
+        client,
+      );
+      if (existing) {
+        return {
+          errorStatus: 409,
+          error: 'Winner payout has already been recorded for this month.',
+        };
+      }
+
+      const kycPayoutPolicy = await pgQueryOne<{ kyc_require_before_payout?: boolean | number }>(
+        'SELECT kyc_require_before_payout FROM company_settings LIMIT 1',
+        [],
+        client,
+      );
+      if (kycPayoutPolicy?.kyc_require_before_payout) {
+        const custKyc = await pgQueryOne<{ kyc_status: string }>(
+          'SELECT kyc_status FROM customers WHERE id = $1',
+          [month.winner_customer_id],
+          client,
+        );
+        if (custKyc && custKyc.kyc_status !== 'VERIFIED') {
+          return {
+            errorStatus: 403,
+            error: `Customer KYC must be VERIFIED before payout disbursement (current: ${custKyc.kyc_status}).`,
+          };
+        }
+      }
+
+      const payoutId = await nextPgSequenceId('payouts', 'id', client);
+      const payoutCode = `PAYOUT-BD-${String(payoutId).padStart(5, '0')}`;
+
+      const payout = await pgQueryOne(
+        `INSERT INTO payouts (
+          id, payout_code, chit_category, customer_id, bid_month_id, month_number,
+          payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by
+        ) VALUES ($1, $2, 'BID', $3, $4, $5, $6, $7, $8, $9, 'PAID', $10, $11)
+        RETURNING *`,
+        [
+          payoutId,
           payoutCode,
           month.winner_customer_id,
           month.id,
@@ -753,20 +1523,30 @@ bidChitRouter.post(
           d.transactionRef || null,
           d.notes || null,
           getActorUserId(req.user),
-        );
-      return Number(insert.lastInsertRowid);
+        ],
+        client,
+      );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'BID_PAYOUT_DISBURSED',
+          entityType: 'payouts',
+          entityId: payoutId,
+          details: { bidMonthId, customerId: month.winner_customer_id, payoutPaise: month.payout_paise },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { payout };
     });
 
-    recordAuditLog({
-      user: req.user,
-      action: 'BID_PAYOUT_DISBURSED',
-      entityType: 'payouts',
-      entityId: payoutId,
-      details: { bidMonthId, customerId: month.winner_customer_id, payoutPaise: month.payout_paise },
-      ipAddress: req.ip,
-    });
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
 
-    const payout = db.prepare('SELECT * FROM payouts WHERE id = ?').get(payoutId);
-    res.status(201).json({ payout });
+    res.status(201).json({ payout: outcome.payout });
   },
 );

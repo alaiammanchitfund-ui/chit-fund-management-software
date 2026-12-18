@@ -1,3 +1,4 @@
+import { t as tr } from '@/lib/language';
 import React from 'react';
 import { formatINR } from '@shared/money';
 
@@ -9,7 +10,7 @@ export function MonthlyCollectionChart({
   if (!data.length) {
     return (
       <div className="h-56 flex items-center justify-center text-xs text-[#758195]">
-        No collection records yet.
+        {tr("No collection records yet.")}
       </div>
     );
   }
@@ -20,24 +21,27 @@ export function MonthlyCollectionChart({
     <div className="space-y-3">
       <div className="flex items-center justify-end gap-4 text-[11px] text-[#758195]">
         <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-xs bg-[#14243A]" /> Fixed Chit
+          <span className="w-2.5 h-2.5 rounded-xs bg-[#14243A]" /> {tr("Fixed Chit")}
         </span>
         <span className="inline-flex items-center gap-1.5">
-          <span className="w-2.5 h-2.5 rounded-xs bg-[#3676B8]" /> Bid Chit
+          <span className="w-2.5 h-2.5 rounded-xs bg-[#3676B8]" /> {tr("Bid Chit")}
         </span>
       </div>
-      <div className="h-48 flex items-end gap-3 pt-4 border-b border-[#E2E8F0] pb-2">
-        {data.map((item) => {
-          const fixedPct = Math.round((item.fixed_paise / maxVal) * 100);
-          const bidPct = Math.round((item.bid_paise / maxVal) * 100);
-          return (
-            <div
-              key={item.month}
-              className="flex-1 flex flex-col items-center justify-end h-full group relative"
-            >
-              <div className="hidden group-hover:block absolute -top-2 bg-[#14243A] text-white text-[10px] px-2 py-1 rounded shadow-md whitespace-nowrap z-10">
-                {item.month}: {formatINR(item.total_paise)}
-              </div>
+      <div className="overflow-x-auto">
+        <div className="h-48 min-w-[260px] flex items-end gap-2 sm:gap-3 pt-4 border-b border-[#E2E8F0] pb-2">
+          {data.map((item) => {
+            const fixedPct = Math.round((item.fixed_paise / maxVal) * 100);
+            const bidPct = Math.round((item.bid_paise / maxVal) * 100);
+            return (
+              <div
+                key={item.month}
+                tabIndex={0}
+                aria-label={`${item.month}: ${formatINR(item.total_paise)}`}
+                className="flex-1 min-w-[36px] flex flex-col items-center justify-end h-full group relative focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3676B8] rounded"
+              >
+                <div className="hidden group-hover:block group-focus-within:block absolute -top-2 bg-[#14243A] text-white text-[10px] px-2 py-1 rounded shadow-md whitespace-nowrap z-10">
+                  {item.month}: {formatINR(item.total_paise)}
+                </div>
               <div className="w-full max-w-[42px] flex flex-col justify-end h-full gap-0.5">
                 {item.bid_paise > 0 && (
                   <div
@@ -54,10 +58,11 @@ export function MonthlyCollectionChart({
                   />
                 )}
               </div>
-              <span className="text-[10px] text-[#758195] mt-2 font-medium">{item.month}</span>
-            </div>
-          );
-        })}
+                <span className="text-[10px] text-[#758195] mt-2 font-medium whitespace-nowrap">{item.month}</span>
+              </div>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
@@ -71,7 +76,7 @@ export function PaymentStatusChart({
   if (!data.length) {
     return (
       <div className="h-56 flex items-center justify-center text-xs text-[#758195]">
-        No payment records yet.
+        {tr("No payment records yet.")}
       </div>
     );
   }
@@ -118,32 +123,36 @@ export function MonthlyPayoutChart({
   if (!data.length) {
     return (
       <div className="h-44 flex items-center justify-center text-xs text-[#758195]">
-        No disbursements recorded yet.
+        {tr("No disbursements recorded yet.")}
       </div>
     );
   }
 
   const maxVal = Math.max(...data.map((d) => d.total_paise), 1);
   return (
-    <div className="h-44 flex items-end gap-3 pt-4 border-b border-[#E2E8F0] pb-2">
-      {data.map((item) => {
-        const pct = Math.round((item.total_paise / maxVal) * 100);
-        return (
-          <div
-            key={item.month}
-            className="flex-1 flex flex-col items-center justify-end h-full group relative"
-          >
-            <div className="hidden group-hover:block absolute -top-2 bg-[#14243A] text-white text-[10px] px-2 py-1 rounded shadow-md whitespace-nowrap z-10">
-              {item.month}: {formatINR(item.total_paise)}
-            </div>
+    <div className="overflow-x-auto">
+      <div className="h-44 min-w-[240px] flex items-end gap-2 sm:gap-3 pt-4 border-b border-[#E2E8F0] pb-2">
+        {data.map((item) => {
+          const pct = Math.round((item.total_paise / maxVal) * 100);
+          return (
             <div
-              className="w-full max-w-[38px] bg-[#244A73] rounded-t-xs transition-all duration-300"
-              style={{ height: `${Math.max(6, pct)}%` }}
-            />
-            <span className="text-[10px] text-[#758195] mt-2 font-medium">{item.month}</span>
-          </div>
-        );
-      })}
+              key={item.month}
+              tabIndex={0}
+              aria-label={`${item.month}: ${formatINR(item.total_paise)}`}
+              className="flex-1 min-w-[36px] flex flex-col items-center justify-end h-full group relative focus:outline-none focus-visible:ring-2 focus-visible:ring-[#3676B8] rounded"
+            >
+              <div className="hidden group-hover:block group-focus-within:block absolute -top-2 bg-[#14243A] text-white text-[10px] px-2 py-1 rounded shadow-md whitespace-nowrap z-10">
+                {item.month}: {formatINR(item.total_paise)}
+              </div>
+              <div
+                className="w-full max-w-[38px] bg-[#244A73] rounded-t-xs transition-all duration-300"
+                style={{ height: `${Math.max(6, pct)}%` }}
+              />
+              <span className="text-[10px] text-[#758195] mt-2 font-medium whitespace-nowrap">{item.month}</span>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

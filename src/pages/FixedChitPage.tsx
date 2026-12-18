@@ -1,32 +1,41 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { PaymentStatusFilter, type PaymentFilter } from '@/components/PaymentStatusFilter';
+import { FixedCollections, defaultCollectionMonth } from '@/components/FixedCollections';
+import { FIXED_CAPACITY, fixedGroupSlots, unusedGroupName } from '@shared/fixedGroups';
+import { t as tr } from '@/lib/language';
+import { businessNow } from '@shared/businessDate';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeft,
   CheckCircle2,
-  Eye,
+  Layers,
   Plus,
-  ShieldAlert,
-  TableProperties,
+  RotateCcw,
+  Save,
+  Search,
+  Trash2,
   Wallet,
 } from 'lucide-react';
+import {
+  MemberInstallmentManager,
+  type InstallmentDueItem,
+} from '@/components/MemberInstallmentManager';
+import { MemberPicker } from '@/components/MemberPicker';
 import { api } from '@/lib/api';
 import {
   Badge,
   Button,
   Card,
   CurrencyText,
-  DataTable,
   ErrorBanner,
   InputField,
   LoadingState,
   Modal,
   SelectField,
-  Tabs,
   statusBadge,
-  type ColumnDef,
 } from '@/components/ui/Primitives';
 import { useAuth } from '@/context/AuthContext';
 import { formatINR } from '@shared/money';
 import type { FixedSeriesCode } from '@shared/types';
-import type { FixedRegistrationPreview } from '@shared/fixedChitEngine';
 
 interface FixedSeriesRow {
   series_code: FixedSeriesCode;
@@ -36,13 +45,6 @@ interface FixedSeriesRow {
   company_cut_paise: number;
   duration_months: number;
   multiplier_from_a: number;
-}
-
-interface FixedScheduleItem {
-  seriesCode: FixedSeriesCode;
-  monthNumber: number;
-  beforeAmountPaise: number;
-  afterAmountPaise: number;
 }
 
 interface FixedGroupRow {
@@ -57,16 +59,22 @@ interface FixedGroupRow {
   enforce_unique_withdrawal_month: number;
   status: string;
   member_count: number;
+  active_members?: number;
+  completed_members?: number;
   taken_months_csv: string | null;
 }
 
-interface FixedMembershipRow {
+export interface FixedMembershipRow {
   id: number;
   membership_code: string;
   customer_id: number;
   customer_name: string;
   customer_code: string;
+  customer_mobile?: string;
+  source_installment_paise?: number;
+  source_month_number?: number;
   group_id: number;
+  group_code?: string;
   group_name: string;
   series_code: FixedSeriesCode;
   chit_value_paise: number;
@@ -78,31 +86,36 @@ interface FixedMembershipRow {
   payout_status: 'PENDING' | 'PAID';
   membership_status: string;
   registration_date: string;
+  paid_installments?: number;
+  pending_installments?: number;
+  overdue_installments?: number;
+  payment_status?: string;
 }
 
-interface FixedDueRow {
-  id: number;
-  month_number: number;
-  due_date: string;
+type FixedDueRow = InstallmentDueItem & {
   installment_type: 'BEFORE' | 'AFTER';
-  installment_paise: number;
-  amount_paid_paise: number;
-  balance_paise: number;
-  status: string;
   is_withdrawal_month: number;
-}
+};
 
 export function FixedChitPage() {
   const { hasPermission } = useAuth();
-  const [tab, setTab] = useState<'memberships' | 'groups' | 'schedule'>('memberships');
+  const [seriesFilter, setSeriesFilter] = useState<FixedSeriesCode | ''>('');
+  const [selectedGroupId, setSelectedGroupId] = useState<number | null>(null);
+  const [collectionMonth, setCollectionMonth] = useState(1);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberStatusFilter, setMemberStatusFilter] = useState<PaymentFilter>('ALL');
   const [seriesList, setSeriesList] = useState<FixedSeriesRow[]>([]);
-  const [scheduleList, setScheduleList] = useState<FixedScheduleItem[]>([]);
-  const [consistencyValid, setConsistencyValid] = useState(true);
   const [groups, setGroups] = useState<FixedGroupRow[]>([]);
   const [memberships, setMemberships] = useState<FixedMembershipRow[]>([]);
-  const [customers, setCustomers] = useState<Array<{ id: number; customer_code: string; full_name: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [enrollSuccess, setEnrollSuccess] = useState<{
+    customerName: string;
+    customerCode: string;
+    groupName: string;
+    membershipCode: string;
+    withdrawalMonth: number;
+  } | null>(null);
 
   // Selected membership schedule view
   const [selectedMembershipId, setSelectedMembershipId] = useState<number | null>(null);
@@ -115,36 +128,24 @@ export function FixedChitPage() {
   // Create Group Modal
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [groupForm, setGroupForm] = useState({
-    groupName: '',
     seriesCode: 'A' as FixedSeriesCode,
+    groupNumber: 1,
     startDate: new Date().toISOString().slice(0, 10),
     enforceUniqueWithdrawalMonth: true,
   });
   const [groupSaving, setGroupSaving] = useState(false);
   const [groupError, setGroupError] = useState<string | null>(null);
 
-  // Register Customer Modal + Live Preview
+  // Member selection
   const [regModalOpen, setRegModalOpen] = useState(false);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [regForm, setRegForm] = useState({
-    customerId: '',
     groupId: '',
-    withdrawalMonth: 7,
-    registrationDate: new Date().toISOString().slice(0, 10),
+    withdrawalMonth: 0,
   });
-  const [regPreview, setRegPreview] = useState<
-    (Omit<FixedRegistrationPreview, 'schedule'> & { schedule: Array<{ monthNumber: number; dueDate: string; installmentType: 'BEFORE' | 'AFTER'; installmentPaise: number; isWithdrawalMonth: boolean }> }) | null
-  >(null);
+  const [regIdempotencyKey, setRegIdempotencyKey] = useState('');
   const [regError, setRegError] = useState<string | null>(null);
   const [regSaving, setRegSaving] = useState(false);
-
-  // Quick Pay Due Modal
-  const [payDueModal, setPayDueModal] = useState<FixedDueRow | null>(null);
-  const [payAmountRupees, setPayAmountRupees] = useState('');
-  const [payMethod, setPayMethod] = useState<'CASH' | 'UPI' | 'BANK_TRANSFER' | 'CHEQUE' | 'OTHER'>('UPI');
-  const [payRef, setPayRef] = useState('');
-  const [payDate, setPayDate] = useState(new Date().toISOString().slice(0, 10));
-  const [payError, setPayError] = useState<string | null>(null);
-  const [paySaving, setPaySaving] = useState(false);
 
   // Disburse Payout Modal
   const [payoutModalOpen, setPayoutModalOpen] = useState(false);
@@ -153,31 +154,26 @@ export function FixedChitPage() {
   const [payoutRef, setPayoutRef] = useState('');
   const [payoutSaving, setPayoutSaving] = useState(false);
   const [payoutError, setPayoutError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ kind: 'group' | 'membership'; id: number; label: string } | null>(null);
+  const [deleteSaving, setDeleteSaving] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [seriesRes, groupsRes, memRes, custRes] = await Promise.all([
+      const [seriesRes, groupsRes, memRes] = await Promise.all([
         api.get<{
           series: FixedSeriesRow[];
-          schedule: FixedScheduleItem[];
-          consistency: { valid: boolean };
         }>('/api/fixed-chit/series'),
         api.get<{ groups: FixedGroupRow[] }>('/api/fixed-chit/groups'),
         api.get<{ memberships: FixedMembershipRow[] }>('/api/fixed-chit/memberships'),
-        api.get<{ customers: Array<{ id: number; customer_code: string; full_name: string }> }>(
-          '/api/customers?status=ACTIVE',
-        ),
       ]);
       setSeriesList(seriesRes.series);
-      setScheduleList(seriesRes.schedule);
-      setConsistencyValid(seriesRes.consistency.valid);
       setGroups(groupsRes.groups);
       setMemberships(memRes.memberships);
-      setCustomers(custRes.customers);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load Fixed Chit module');
+      setError(err instanceof Error ? err.message : tr("Failed to load Fixed Chit module"));
     } finally {
       setLoading(false);
     }
@@ -196,7 +192,7 @@ export function FixedChitPage() {
       }>(`/api/fixed-chit/memberships/${id}`);
       setMemberDetail(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load schedule');
+      setError(err instanceof Error ? err.message : tr("Failed to load schedule"));
     }
   }, []);
 
@@ -204,38 +200,20 @@ export function FixedChitPage() {
     if (selectedMembershipId) void loadMembershipDetail(selectedMembershipId);
   }, [selectedMembershipId, loadMembershipDetail]);
 
-  // Live preview effect for registration modal
-  useEffect(() => {
-    if (!regModalOpen || !regForm.groupId) {
-      setRegPreview(null);
-      return;
-    }
-    const selectedGroup = groups.find((g) => g.id === Number(regForm.groupId));
-    if (!selectedGroup) return;
-    api
-      .get<{ preview: typeof regPreview }>(
-        `/api/fixed-chit/preview?seriesCode=${selectedGroup.series_code}&withdrawalMonth=${regForm.withdrawalMonth}&startDate=${selectedGroup.start_date}`,
-      )
-      .then((res) => setRegPreview(res.preview))
-      .catch(() => setRegPreview(null));
-  }, [regModalOpen, regForm.groupId, regForm.withdrawalMonth, groups]);
 
   const handleCreateGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     setGroupError(null);
     setGroupSaving(true);
     try {
-      await api.post('/api/fixed-chit/groups', groupForm);
+      const target = (await api.post<{ group: FixedGroupRow }>('/api/fixed-chit/groups', groupForm)).group;
       setGroupModalOpen(false);
-      setGroupForm({
-        groupName: '',
-        seriesCode: 'A',
-        startDate: new Date().toISOString().slice(0, 10),
-        enforceUniqueWithdrawalMonth: true,
-      });
+      setSeriesFilter(groupForm.seriesCode);
+      openMembers(target.id, target.start_date);
       await loadAll();
+
     } catch (err) {
-      setGroupError(err instanceof Error ? err.message : 'Failed to create group');
+      setGroupError(err instanceof Error ? err.message : tr("Failed to create group"));
     } finally {
       setGroupSaving(false);
     }
@@ -243,48 +221,45 @@ export function FixedChitPage() {
 
   const handleRegisterMember = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (regSaving) return;
+
+    if (!selectedCustomerId) {
+      setRegError(tr('Select an existing customer'));
+      return;
+    }
+    if (!regForm.groupId) {
+      setRegError(tr('Please select a Fixed Chit Group.'));
+      return;
+    }
+
     setRegError(null);
     setRegSaving(true);
     try {
-      await api.post('/api/fixed-chit/memberships', {
-        customerId: Number(regForm.customerId),
+      const res = await api.post<{
+        membership: { membership_code: string; withdrawal_month: number };
+        customer: { customer_code: string; full_name: string };
+        group: { group_name: string };
+      }>('/api/fixed-chit/memberships', {
+        customerId: selectedCustomerId,
         groupId: Number(regForm.groupId),
         withdrawalMonth: Number(regForm.withdrawalMonth),
-        registrationDate: regForm.registrationDate,
+        confirmSharedMonth: needsSharedMonth,
+        registrationDate: businessNow().date,
+        idempotencyKey: regIdempotencyKey,
       });
       setRegModalOpen(false);
+      setEnrollSuccess({
+        customerName: res.customer.full_name,
+        customerCode: res.customer.customer_code,
+        groupName: res.group.group_name,
+        membershipCode: res.membership.membership_code,
+        withdrawalMonth: res.membership.withdrawal_month,
+      });
       await loadAll();
     } catch (err) {
-      setRegError(err instanceof Error ? err.message : 'Registration failed');
+      setRegError(err instanceof Error ? err.message : tr("Registration failed"));
     } finally {
       setRegSaving(false);
-    }
-  };
-
-  const handlePayDue = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!payDueModal) return;
-    setPayError(null);
-    setPaySaving(true);
-    try {
-      const paise = Math.round(Number(payAmountRupees) * 100);
-      await api.post('/api/payments', {
-        chitCategory: 'FIXED',
-        dueId: payDueModal.id,
-        amountPaise: paise,
-        paymentMethod: payMethod,
-        paymentStatus: 'COMPLETED',
-        paymentDate: payDate,
-        transactionRef: payRef || null,
-        idempotencyKey: `FX-${payDueModal.id}-${Date.now()}`,
-      });
-      setPayDueModal(null);
-      if (selectedMembershipId) await loadMembershipDetail(selectedMembershipId);
-      await loadAll();
-    } catch (err) {
-      setPayError(err instanceof Error ? err.message : 'Payment failed');
-    } finally {
-      setPaySaving(false);
     }
   };
 
@@ -303,13 +278,65 @@ export function FixedChitPage() {
       await loadMembershipDetail(selectedMembershipId);
       await loadAll();
     } catch (err) {
-      setPayoutError(err instanceof Error ? err.message : 'Payout failed');
+      setPayoutError(err instanceof Error ? err.message : tr("Payout failed"));
     } finally {
       setPayoutSaving(false);
     }
   };
 
-  if (loading) return <LoadingState label="Loading Fixed Chit schedules..." />;
+  const handleOpenEnrollModal = (target: FixedGroupRow) => {
+    const taken = new Set((target.taken_months_csv || '').split(',').map(Number));
+    const available = Array.from({ length: FIXED_CAPACITY - 1 }, (_, i) => i + 2).find(m => !taken.has(m));
+    setRegError(null);
+    setSelectedCustomerId(null);
+    setRegIdempotencyKey(`FX-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+    setRegForm({
+      groupId: String(target.id),
+      withdrawalMonth: target.enforce_unique_withdrawal_month ? available ?? 0 : 2,
+    });
+    setRegModalOpen(true);
+  };
+
+  const activeGroup = useMemo(
+    () => groups.find((g) => g.id === selectedGroupId) ?? null,
+    [groups, selectedGroupId],
+  );
+
+  const names = groups.map(g => g.group_name);
+  const availableNames = fixedGroupSlots(groupForm.seriesCode, names).filter(name => !names.includes(name));
+  const tableRows = groups.filter(group => group.series_code === seriesFilter)
+    .sort((a, b) => Number(a.group_name.replace(/\D/g,'')) - Number(b.group_name.replace(/\D/g,'')));
+
+  function openMembers(id: number, start = groups.find(g => g.id === id)?.start_date) {
+    const sheetMonths = memberships.filter(m => m.group_id === id && m.source_month_number).map(m => m.source_month_number!);
+    setCollectionMonth(sheetMonths.length ? Math.min(...sheetMonths) : defaultCollectionMonth(start || businessNow().date));
+
+    setSelectedGroupId(id);
+    setMemberSearch('');
+    setMemberStatusFilter('ALL');
+    setEnrollSuccess(null);
+  }
+
+  function openGroupForm(seriesCode: FixedSeriesCode) {
+    const name = unusedGroupName(seriesCode, names);
+    setGroupForm({ seriesCode, groupNumber: Number(name.slice(1)), startDate: businessNow().date, enforceUniqueWithdrawalMonth: true });
+    setGroupError(null);
+    setGroupModalOpen(true);
+  }
+
+  const groupMembers = useMemo(() => {
+    if (!selectedGroupId) return [];
+    const q = memberSearch.trim().toLowerCase();
+    const group = memberships.filter(m => m.group_id === selectedGroupId);
+    if (!q) return group;
+    const matches = new Set(group.filter(m =>
+      [m.customer_name, m.customer_mobile, m.membership_code, m.customer_code]
+        .some(value => value?.toLowerCase().includes(q))
+    ).map(m => m.customer_id));
+    return group.filter(m => matches.has(m.customer_id));
+  }, [memberships, selectedGroupId, memberSearch]);
+
+  if (loading) return <LoadingState label={tr("Loading Fixed Chit schedules...")} />;
   if (error) return <ErrorBanner message={error} onRetry={loadAll} />;
 
   const selectedGroup = groups.find((g) => g.id === Number(regForm.groupId));
@@ -320,572 +347,495 @@ export function FixedChitPage() {
       .map((x) => Number(x)),
   );
 
-  const membershipCols: ColumnDef<FixedMembershipRow>[] = [
-    {
-      key: 'code',
-      header: 'Enrollment',
-      render: (r) => <span className="font-semibold text-[#14243A]">{r.membership_code}</span>,
-    },
-    {
-      key: 'customer',
-      header: 'Customer',
-      sortValue: (r) => r.customer_name,
-      render: (r) => (
-        <div>
-          <div className="font-semibold text-[#182230]">{r.customer_name}</div>
-          <div className="text-[11px] text-[#758195]">{r.group_name}</div>
-        </div>
-      ),
-    },
-    {
-      key: 'series',
-      header: 'Series',
-      render: (r) => (
-        <Badge tone="navy">
-          Series {r.series_code} ({formatINR(r.chit_value_paise)})
-        </Badge>
-      ),
-    },
-    {
-      key: 'wmonth',
-      header: 'Withdrawal',
-      sortValue: (r) => r.withdrawal_month,
-      render: (r) => <span className="font-medium">Month {r.withdrawal_month}</span>,
-    },
-    {
-      key: 'payable',
-      header: 'Total Payable',
-      align: 'right',
-      render: (r) => <CurrencyText paise={r.total_payable_paise} />,
-    },
-    {
-      key: 'paid',
-      header: 'Paid',
-      align: 'right',
-      render: (r) => <CurrencyText paise={r.total_paid_paise} className="text-[#16865C] font-semibold" />,
-    },
-    {
-      key: 'rem',
-      header: 'Remaining',
-      align: 'right',
-      render: (r) => <CurrencyText paise={r.remaining_paise} className="font-semibold" />,
-    },
-    {
-      key: 'payout',
-      header: 'Payout Status',
-      render: (r) => statusBadge(r.payout_status),
-    },
-    {
-      key: 'actions',
-      header: 'Schedule',
-      align: 'right',
-      render: (r) => (
-        <Button
-          size="sm"
-          variant="secondary"
-          icon={<Eye className="w-3.5 h-3.5" />}
-          onClick={() => setSelectedMembershipId(r.id)}
-        >
-          20-Mo Schedule
-        </Button>
-      ),
-    },
-  ];
+  const needsSharedMonth = Boolean(selectedGroup?.enforce_unique_withdrawal_month)
+    && selectedGroup?.member_count === FIXED_CAPACITY - 1 && takenMonths.size === FIXED_CAPACITY - 1;
 
-  // Detail Modal/Drawer View for a Member's 20-Month Fixed Chit Schedule
-  if (selectedMembershipId && memberDetail) {
+  const today = businessNow().date;
+  const activeMemberForPayout = memberDetail?.membership ?? null;
+  const payoutUnlockDate = memberDetail?.dues.find(
+    (d) => activeMemberForPayout && d.is_withdrawal_month && d.month_number === activeMemberForPayout.withdrawal_month,
+  )?.due_date;
+  const payoutLocked =
+    !activeMemberForPayout || !payoutUnlockDate || activeMemberForPayout.withdrawal_month < 2 || today < payoutUnlockDate;
+
+  const renderLevel3 = () => {
+    if (!selectedMembershipId || !memberDetail) return null;
     const m = memberDetail.membership;
+
     return (
       <div className="space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <Button
             size="sm"
             variant="secondary"
+            icon={<ArrowLeft className="w-3.5 h-3.5" />}
             onClick={() => {
               setSelectedMembershipId(null);
               setMemberDetail(null);
             }}
           >
-            ← Back to Fixed Chit Overview
+            {activeGroup
+              ? `${tr('Back to')} ${activeGroup.group_name} ${tr('Members')}`
+              : tr('Back to Fixed Chit')}
           </Button>
-          {m.payout_status === 'PENDING' && hasPermission('payouts.manage') && (
+        </div>
+
+        <MemberInstallmentManager
+          info={{
+            chitCategory: 'FIXED',
+            customerName: m.customer_name,
+            customerCode: m.customer_code,
+            customerMobile: m.customer_mobile || '',
+            memberNumber: m.membership_code,
+            groupName: m.group_name,
+            groupCode: m.group_code || '',
+            chitValuePaise: m.chit_value_paise,
+            registrationDate: m.registration_date,
+            totalPayablePaise: m.total_payable_paise,
+            totalPaidPaise: m.total_paid_paise,
+            remainingPaise: m.remaining_paise,
+            withdrawalMonth: m.withdrawal_month,
+            payoutStatus: m.payout_status,
+            payoutCode: memberDetail.payout?.payout_code ?? null,
+            payoutDate: memberDetail.payout?.payout_date ?? null,
+          }}
+          dues={memberDetail.dues}
+          headerAction={
+            <div className="flex flex-wrap items-center gap-2">
+              {m.payout_status === 'PENDING' && hasPermission('payouts.manage') && (
+                <Button
+                  size="sm"
+                  icon={<Wallet className="w-4 h-4" />}
+                  disabled={payoutLocked}
+                  onClick={() => {
+                    setPayoutError(null);
+                    setPayoutDate(today);
+                    setPayoutModalOpen(true);
+                  }}
+                >
+                  {payoutLocked
+                    ? payoutUnlockDate
+                      ? `${tr('Payout locked until')} ${payoutUnlockDate}`
+                      : tr('Check payout schedule')
+                    : `${tr('Record payout')} · ${formatINR(m.payout_amount_paise)}`}
+                </Button>
+              )}
+              {hasPermission('fixed_chit.manage') && m.payout_status !== 'PAID' && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  icon={<Trash2 className="w-3.5 h-3.5" />}
+                  onClick={() => {
+                    setDeleteError(null);
+                    setDeleteTarget({
+                      kind: 'membership',
+                      id: m.id,
+                      label: `${m.customer_name} (${m.membership_code})`,
+                    });
+                  }}
+                >
+                  {tr('Remove Member')}
+                </Button>
+              )}
+            </div>
+          }
+          onReload={async () => {
+            if (selectedMembershipId) {
+              await loadMembershipDetail(selectedMembershipId);
+            }
+            await loadAll();
+          }}
+        />
+      </div>
+    );
+  };
+
+  const renderLevel2 = () => {
+    if (!activeGroup) return null;
+    const totalGroupMembers = memberships.filter((m) => m.group_id === activeGroup.id).length;
+
+    return (
+      <div className="space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <Button
               size="sm"
-              icon={<Wallet className="w-4 h-4" />}
+              variant="secondary"
+              icon={<ArrowLeft className="w-3.5 h-3.5" />}
               onClick={() => {
-                setPayoutError(null);
-                setPayoutModalOpen(true);
+                setSelectedGroupId(null);
+                setMemberSearch('');
+                setMemberStatusFilter('ALL');
               }}
             >
-              Disburse Month {m.withdrawal_month} Payout ({formatINR(m.payout_amount_paise)})
+              {tr("Back to Fixed Groups")}
+            </Button>
+            <div className="text-sm font-bold text-[#14243A] flex items-center gap-2">
+              <Layers className="w-4 h-4 text-[#3676B8]" />
+              <span>
+                {tr("Fixed Chit")} → {tr("Series")} {activeGroup.series_code} → {activeGroup.group_name} → {tr("Members")}
+              </span>
+            </div>
+          </div>
+
+          {hasPermission('fixed_chit.manage') && (
+            <Button
+              size="sm"
+              variant="danger"
+              icon={<Trash2 className="w-3.5 h-3.5" />}
+              onClick={() => {
+                setDeleteError(null);
+                setDeleteTarget({
+                  kind: 'group',
+                  id: activeGroup.id,
+                  label: `${activeGroup.group_name} (${activeGroup.group_code})`,
+                });
+              }}
+            >
+              {tr('Delete Group')}
             </Button>
           )}
         </div>
 
+        {/* Group Summary Strip */}
         <Card>
-          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-4 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-4 text-xs">
             <div>
-              <div className="text-[#758195]">Customer</div>
-              <div className="font-bold text-sm text-[#182230] mt-0.5">{m.customer_name}</div>
-              <div className="text-[11px] text-[#758195]">{m.membership_code}</div>
+              <div className="text-[#758195]">{tr("Group Name & ID")}</div>
+              <div className="font-bold text-sm text-[#14243A] mt-0.5">{activeGroup.group_name}</div>
+              <div className="text-[11px] text-[#758195]">{activeGroup.group_code}</div>
             </div>
             <div>
-              <div className="text-[#758195]">Series & Chit Value</div>
-              <div className="font-bold text-sm text-[#14243A] mt-0.5">
-                Series {m.series_code} · <CurrencyText paise={m.chit_value_paise} />
+              <div className="text-[#758195]">{tr("Chit Value")}</div>
+              <div className="font-bold text-sm text-[#182230] mt-0.5">
+                <CurrencyText paise={activeGroup.chit_value_paise} />
               </div>
-              <div className="text-[11px] text-[#758195]">{m.group_name}</div>
+              <div className="text-[11px] text-[#758195]">{tr("Series")} {activeGroup.series_code}</div>
             </div>
             <div>
-              <div className="text-[#758195]">Withdrawal & Payout (96%)</div>
+              <div className="text-[#758195]">{tr("Total Enrolled")}</div>
+              <div className="font-bold text-sm text-[#182230] mt-0.5">{totalGroupMembers}</div>
+            </div>
+            <div>
+              <div className="text-[#758195]">{tr("Active Members")}</div>
               <div className="font-bold text-sm text-[#16865C] mt-0.5">
-                Month {m.withdrawal_month} · <CurrencyText paise={m.payout_amount_paise} />
-              </div>
-              <div className="mt-1">{statusBadge(m.payout_status)}</div>
-            </div>
-            <div>
-              <div className="text-[#758195]">Total Payable / Paid</div>
-              <div className="font-bold text-sm text-[#182230] mt-0.5 tabular-nums">
-                <CurrencyText paise={m.total_paid_paise} /> / <CurrencyText paise={m.total_payable_paise} />
-              </div>
-              <div className="text-[11px] text-[#758195]">
-                Remaining: <CurrencyText paise={m.remaining_paise} />
+                {activeGroup.active_members ?? totalGroupMembers}
               </div>
             </div>
             <div>
-              <div className="text-[#758195]">Membership Status</div>
-              <div className="mt-1">{statusBadge(m.membership_status)}</div>
-              {memberDetail.payout && (
-                <div className="text-[11px] text-[#16865C] mt-1">
-                  Paid on {memberDetail.payout.payout_date} ({memberDetail.payout.payout_code})
+              <div className="text-[#758195]">{tr("Completed Members")}</div>
+              <div className="font-bold text-sm text-[#14243A] mt-0.5">
+                {activeGroup.completed_members ?? 0}
+              </div>
+            </div>
+            <div>
+              <div className="text-[#758195]">{tr("Group Status")}</div>
+              <div className="mt-1">{statusBadge(activeGroup.status)}</div>
+            </div>
+          </div>
+        </Card>
+
+        {enrollSuccess && (
+          <div className="p-3.5 rounded-lg bg-[#16865C]/10 border border-[#16865C]/30 text-xs text-[#106344] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold">{tr('Member added successfully.')}</div>
+                <div className="mt-0.5">
+                  {enrollSuccess.customerName} ({enrollSuccess.customerCode}) · {enrollSuccess.groupName} ·{' '}
+                  {tr('Member #')}: <strong>{enrollSuccess.membershipCode}</strong> ·{' '}
+                  {tr('Withdrawal Month')}: <strong>{tr('Month')} {enrollSuccess.withdrawalMonth}</strong>
                 </div>
-              )}
-            </div>
-          </div>
-        </Card>
-
-        <Card title="20-Month Fixed Chit Payment Schedule" noPadding>
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs text-left">
-              <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#758195] uppercase text-[11px]">
-                <tr>
-                  <th className="px-4 py-2.5">Month</th>
-                  <th className="px-4 py-2.5">Due Date</th>
-                  <th className="px-4 py-2.5">Rule</th>
-                  <th className="px-4 py-2.5 text-right">Installment</th>
-                  <th className="px-4 py-2.5 text-right">Amount Paid</th>
-                  <th className="px-4 py-2.5 text-right">Balance</th>
-                  <th className="px-4 py-2.5">Payment Status</th>
-                  <th className="px-4 py-2.5 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0]">
-                {memberDetail.dues.map((due) => {
-                  const isWMonth = Boolean(due.is_withdrawal_month);
-                  const displayStatus =
-                    isWMonth && m.payout_status === 'PAID' && due.status === 'PAID'
-                      ? 'PAYOUT_COMPLETED'
-                      : due.month_number === 1 && due.status === 'PENDING'
-                        ? 'COMPANY_RESERVED'
-                        : due.status;
-
-                  return (
-                    <tr
-                      key={due.id}
-                      className={isWMonth ? 'bg-[#3676B8]/6 font-medium' : 'hover:bg-[#F8FAFC]'}
-                    >
-                      <td className="px-4 py-2.5 font-semibold text-[#182230]">
-                        Month {due.month_number}
-                        {due.month_number === 1 && (
-                          <Badge tone="navy" className="ml-2">
-                            Company Reserved
-                          </Badge>
-                        )}
-                        {isWMonth && (
-                          <Badge tone="info" className="ml-2">
-                            Withdrawal Month
-                          </Badge>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5">{due.due_date}</td>
-                      <td className="px-4 py-2.5">
-                        <Badge tone={due.installment_type === 'BEFORE' ? 'neutral' : 'info'}>
-                          {due.installment_type}
-                        </Badge>
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-semibold tabular-nums">
-                        <CurrencyText paise={due.installment_paise} />
-                      </td>
-                      <td className="px-4 py-2.5 text-right text-[#16865C] font-semibold tabular-nums">
-                        <CurrencyText paise={due.amount_paid_paise} />
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-semibold tabular-nums">
-                        <CurrencyText paise={due.balance_paise} />
-                      </td>
-                      <td className="px-4 py-2.5">{statusBadge(displayStatus)}</td>
-                      <td className="px-4 py-2.5 text-right">
-                        {due.balance_paise > 0 && hasPermission('payments.record') ? (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => {
-                              setPayDueModal(due);
-                              setPayAmountRupees(String(due.balance_paise / 100));
-                              setPayRef('');
-                              setPayError(null);
-                            }}
-                          >
-                            Record Payment
-                          </Button>
-                        ) : (
-                          <span className="text-[11px] text-[#758195]">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-
-        {/* Record Payment Modal */}
-        <Modal
-          open={Boolean(payDueModal)}
-          onClose={() => setPayDueModal(null)}
-          title={`Record Fixed Chit Payment — Month ${payDueModal?.month_number}`}
-          subtitle={
-            payDueModal
-              ? `Open Balance: ${formatINR(payDueModal.balance_paise)}`
-              : undefined
-          }
-          size="sm"
-        >
-          <form onSubmit={handlePayDue} className="space-y-3.5">
-            {payError && <ErrorBanner message={payError} />}
-            <InputField
-              label="Amount (INR)"
-              type="number"
-              step="1"
-              min="1"
-              required
-              value={payAmountRupees}
-              onChange={(e) => setPayAmountRupees(e.target.value)}
-            />
-            <SelectField
-              label="Payment Method"
-              value={payMethod}
-              onChange={(e) => setPayMethod(e.target.value as typeof payMethod)}
-            >
-              <option value="UPI">UPI</option>
-              <option value="CASH">Cash</option>
-              <option value="BANK_TRANSFER">Bank Transfer</option>
-              <option value="CHEQUE">Cheque</option>
-              <option value="OTHER">Other</option>
-            </SelectField>
-            <InputField
-              label="Payment Date"
-              type="date"
-              required
-              value={payDate}
-              onChange={(e) => setPayDate(e.target.value)}
-            />
-            <InputField
-              label="Transaction Reference"
-              value={payRef}
-              onChange={(e) => setPayRef(e.target.value)}
-              placeholder="UPI ID / UTR / Cheque #"
-            />
-            <div className="flex justify-end gap-2 pt-2">
-              <Button type="button" variant="secondary" onClick={() => setPayDueModal(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" loading={paySaving}>
-                Confirm Payment
-              </Button>
-            </div>
-          </form>
-        </Modal>
-
-        {/* Disburse Payout Modal */}
-        <Modal
-          open={payoutModalOpen}
-          onClose={() => setPayoutModalOpen(false)}
-          title="Disburse Fixed Chit Payout"
-          subtitle={`Series ${m.series_code} · Month ${m.withdrawal_month} · 96% Fixed Payout`}
-          size="sm"
-        >
-          <form onSubmit={handleDisbursePayout} className="space-y-3.5">
-            {payoutError && <ErrorBanner message={payoutError} />}
-            <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs space-y-1">
-              <div className="flex justify-between">
-                <span className="text-[#758195]">Recipient:</span>
-                <span className="font-semibold">{m.customer_name}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-[#758195]">Payout Amount:</span>
-                <span className="font-bold text-[#16865C]">
-                  <CurrencyText paise={m.payout_amount_paise} />
-                </span>
               </div>
             </div>
-            <InputField
-              label="Disbursement Date"
-              type="date"
-              required
-              value={payoutDate}
-              onChange={(e) => setPayoutDate(e.target.value)}
-            />
-            <SelectField
-              label="Disbursement Method"
-              value={payoutMethod}
-              onChange={(e) => setPayoutMethod(e.target.value as typeof payoutMethod)}
+            <button
+              type="button"
+              onClick={() => setEnrollSuccess(null)}
+              className="text-[#106344] hover:underline font-semibold cursor-pointer"
             >
-              <option value="BANK_TRANSFER">Bank Transfer (NEFT/RTGS/IMPS)</option>
-              <option value="UPI">UPI</option>
-              <option value="CHEQUE">Cheque</option>
-              <option value="CASH">Cash</option>
-              <option value="OTHER">Other</option>
-            </SelectField>
-            <InputField
-              label="Transaction / Cheque Reference"
-              value={payoutRef}
-              onChange={(e) => setPayoutRef(e.target.value)}
-              placeholder="UTR or Cheque number"
-            />
-            <div className="flex justify-end gap-2 pt-2">
-              <Button type="button" variant="secondary" onClick={() => setPayoutModalOpen(false)}>
-                Cancel
-              </Button>
-              <Button type="submit" loading={payoutSaving}>
-                Confirm Payout
-              </Button>
+              {tr('Dismiss')}
+            </button>
+          </div>
+        )}
+
+        {/* Group Members Search, Filters & Table */}
+        <Card
+          title={activeGroup.group_name + ' · ' + tr('Members')}
+          action={hasPermission('fixed_chit.manage') && activeGroup.status === 'ACTIVE' && activeGroup.member_count < FIXED_CAPACITY && (
+            <Button size="sm" icon={<Plus size={16}/>} onClick={() => handleOpenEnrollModal(activeGroup)}>
+              {tr('Add Member')}
+            </Button>
+          )}
+          subtitle={tr("Choose the payment month once for everyone.")}
+          noPadding
+        >
+          <div className="px-4 py-3 border-b border-[#E2E8F0] bg-[#F8FAFC] flex flex-wrap items-center gap-3">
+            <div className="relative w-full sm:flex-1 sm:min-w-[200px]">
+              <Search className="w-3.5 h-3.5 text-[#758195] absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={memberSearch}
+                onChange={(e) => setMemberSearch(e.target.value)}
+                placeholder={tr("Search by customer name or mobile number...")}
+                className="w-full min-h-10 sm:min-h-8 h-10 sm:h-8 pl-8 pr-2.5 rounded-md border border-[#E2E8F0] bg-white text-xs focus:outline-none focus:ring-2 focus:ring-[#3676B8]"
+              />
             </div>
-          </form>
-        </Modal>
+
+            <PaymentStatusFilter value={memberStatusFilter} onChange={setMemberStatusFilter} />
+
+            {(memberSearch || memberStatusFilter !== 'ALL') && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<RotateCcw className="w-3.5 h-3.5" />}
+                onClick={() => {
+                  setMemberSearch('');
+                  setMemberStatusFilter('ALL');
+                }}
+              >
+                {tr("Reset Filters")}
+              </Button>
+            )}
+          </div>
+
+          <FixedCollections
+            key={activeGroup.id}
+            group={activeGroup}
+            members={groupMembers}
+            month={collectionMonth}
+            setMonth={setCollectionMonth}
+            filter={memberStatusFilter}
+            details={setSelectedMembershipId}
+            refresh={async () => {
+              const res = await api.get<{ memberships: FixedMembershipRow[] }>('/api/fixed-chit/memberships');
+              setMemberships(res.memberships);
+            }}
+          />
+        </Card>
       </div>
     );
-  }
-
-  // Group rows by month for the 80-row reference viewer
-  const scheduleByMonth = Array.from({ length: 20 }, (_, i) => {
-    const m = i + 1;
-    const find = (code: FixedSeriesCode) =>
-      scheduleList.find((r) => r.seriesCode === code && r.monthNumber === m);
-    return {
-      month: m,
-      A: find('A'),
-      B: find('B'),
-      C: find('C'),
-      D: find('D'),
-    };
-  });
+  };
 
   return (
     <div className="space-y-5">
-      {/* Header & Actions */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-bold text-[#182230]">Fixed Chit Management (Series A–D)</h2>
-          <p className="text-xs text-[#758195]">
-            20-month fixed schedules with 96% payout, 4% company cut, and Month 1 company reservation.
-          </p>
-        </div>
-        {hasPermission('fixed_chit.manage') && (
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={<Plus className="w-3.5 h-3.5" />}
-              onClick={() => {
-                setGroupError(null);
-                setGroupModalOpen(true);
-              }}
-            >
-              New Fixed Group
-            </Button>
-            <Button
-              size="sm"
-              icon={<Plus className="w-3.5 h-3.5" />}
-              disabled={groups.length === 0 || customers.length === 0}
-              onClick={() => {
-                setRegError(null);
-                setRegForm({
-                  customerId: customers[0] ? String(customers[0].id) : '',
-                  groupId: groups[0] ? String(groups[0].id) : '',
-                  withdrawalMonth: 7,
-                  registrationDate: new Date().toISOString().slice(0, 10),
-                });
-                setRegModalOpen(true);
-              }}
-            >
-              Enroll Customer
-            </Button>
-          </div>
-        )}
-      </div>
-
-      {/* Four Series Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        {seriesList.map((s) => (
-          <div
-            key={s.series_code}
-            className="bg-white border border-[#E2E8F0] rounded-lg p-4 shadow-card"
-          >
-            <div className="flex items-center justify-between">
-              <Badge tone="navy">Series {s.series_code}</Badge>
-              <span className="text-[11px] text-[#758195]">{s.duration_months} Months</span>
+      {selectedMembershipId && memberDetail ? (
+        renderLevel3()
+      ) : activeGroup ? (
+        renderLevel2()
+      ) : (
+        <div className="space-y-5">
+          {/* Header & Actions */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-[#758195]">
+              {tr("Select a series to view groups and available seats.")}
             </div>
-            <div className="text-lg font-bold text-[#182230] mt-2.5 tabular-nums">
-              <CurrencyText paise={s.chit_value_paise} />
-            </div>
-            <div className="mt-2 pt-2 border-t border-[#F1F5F9] flex justify-between text-xs">
-              <span className="text-[#758195]">Payout (96%)</span>
-              <span className="font-semibold text-[#16865C]">
-                <CurrencyText paise={s.payout_paise} />
-              </span>
-            </div>
-            <div className="flex justify-between text-xs mt-1">
-              <span className="text-[#758195]">Company Cut (4%)</span>
-              <span className="font-medium text-[#182230]">
-                <CurrencyText paise={s.company_cut_paise} />
-              </span>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Tabs */}
-      <Card noPadding>
-        <div className="px-4 pt-2 flex flex-wrap items-center justify-between gap-2">
-          <Tabs
-            active={tab}
-            onChange={setTab}
-            tabs={[
-              { id: 'memberships', label: 'Enrolled Customers', count: memberships.length },
-              { id: 'groups', label: 'Fixed Groups', count: groups.length },
-              { id: 'schedule', label: 'Official 80-Row Schedule (V1.1)', count: 80 },
-            ]}
-          />
-          <div className="pb-2 pr-2">
-            {consistencyValid ? (
-              <Badge tone="success">
-                <CheckCircle2 className="w-3 h-3 mr-1" /> Multiplier Check Verified (B=2×A, C=5×A, D=10×A)
-              </Badge>
-            ) : (
-              <Badge tone="danger">
-                <ShieldAlert className="w-3 h-3 mr-1" /> Schedule Consistency Warning
-              </Badge>
+            {hasPermission('fixed_chit.manage') && (
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  onClick={() => openGroupForm(seriesFilter || 'A')}
+                >
+                  {tr("New Fixed Group")}
+                </Button>
+              </div>
             )}
           </div>
-        </div>
 
-        <div className="p-4">
-          {tab === 'memberships' && (
-            <DataTable
-              rows={memberships}
-              columns={membershipCols}
-              keyExtractor={(r) => r.id}
-              onRowClick={(r) => setSelectedMembershipId(r.id)}
-              emptyTitle="No Fixed Chit enrollments"
-              emptyDescription="Create a Fixed Chit group and enroll a customer to generate their 20-month schedule."
-            />
-          )}
-
-          {tab === 'groups' && (
-            <DataTable
-              rows={groups}
-              keyExtractor={(r) => r.id}
-              columns={[
-                { key: 'code', header: 'Group Code', render: (r) => <span className="font-semibold">{r.group_code}</span> },
-                { key: 'name', header: 'Group Name', render: (r) => r.group_name },
-                { key: 'series', header: 'Series', render: (r) => <Badge tone="navy">Series {r.series_code}</Badge> },
-                { key: 'start', header: 'Start Date', render: (r) => r.start_date },
-                { key: 'members', header: 'Members', align: 'center', render: (r) => r.member_count },
-                {
-                  key: 'unique',
-                  header: 'Unique Slot Rule',
-                  render: (r) =>
-                    r.enforce_unique_withdrawal_month ? (
-                      <Badge tone="info">One Customer / Month</Badge>
-                    ) : (
-                      <Badge tone="neutral">Duplicates Allowed</Badge>
-                    ),
-                },
-                { key: 'status', header: 'Status', render: (r) => statusBadge(r.status) },
-              ]}
-              emptyTitle="No Fixed Chit groups"
-            />
-          )}
-
-          {tab === 'schedule' && (
-            <div className="overflow-x-auto border border-[#E2E8F0] rounded-lg">
-              <table className="w-full text-xs text-right">
-                <thead className="bg-[#14243A] text-white">
-                  <tr>
-                    <th className="px-3 py-2.5 text-left">Month</th>
-                    <th className="px-3 py-2.5">A / Before</th>
-                    <th className="px-3 py-2.5">A / After</th>
-                    <th className="px-3 py-2.5">B / Before</th>
-                    <th className="px-3 py-2.5">B / After</th>
-                    <th className="px-3 py-2.5">C / Before</th>
-                    <th className="px-3 py-2.5">C / After</th>
-                    <th className="px-3 py-2.5">D / Before</th>
-                    <th className="px-3 py-2.5">D / After</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E2E8F0] tabular-nums">
-                  {scheduleByMonth.map((row) => (
-                    <tr key={row.month} className={row.month === 1 ? 'bg-[#F8FAFC] font-medium' : 'hover:bg-[#F8FAFC]'}>
-                      <td className="px-3 py-2 text-left font-semibold text-[#182230]">
-                        Month {row.month}
-                        {row.month === 1 && <span className="ml-1.5 text-[10px] text-[#758195]">(Reserved)</span>}
-                      </td>
-                      <td className="px-3 py-2">{row.A ? formatINR(row.A.beforeAmountPaise) : '-'}</td>
-                      <td className="px-3 py-2 text-[#244A73] font-medium">{row.A ? formatINR(row.A.afterAmountPaise) : '-'}</td>
-                      <td className="px-3 py-2">{row.B ? formatINR(row.B.beforeAmountPaise) : '-'}</td>
-                      <td className="px-3 py-2 text-[#244A73] font-medium">{row.B ? formatINR(row.B.afterAmountPaise) : '-'}</td>
-                      <td className="px-3 py-2">{row.C ? formatINR(row.C.beforeAmountPaise) : '-'}</td>
-                      <td className="px-3 py-2 text-[#244A73] font-medium">{row.C ? formatINR(row.C.afterAmountPaise) : '-'}</td>
-                      <td className="px-3 py-2">{row.D ? formatINR(row.D.beforeAmountPaise) : '-'}</td>
-                      <td className="px-3 py-2 text-[#244A73] font-medium">{row.D ? formatINR(row.D.afterAmountPaise) : '-'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+          {enrollSuccess && (
+            <div className="p-3.5 rounded-lg bg-[#16865C]/10 border border-[#16865C]/30 text-xs text-[#106344] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-bold">{tr('Member added successfully.')}</div>
+                  <div className="mt-0.5">
+                    {enrollSuccess.customerName} ({enrollSuccess.customerCode}) · {enrollSuccess.groupName} ·{' '}
+                    {tr('Member #')}: <strong>{enrollSuccess.membershipCode}</strong> ·{' '}
+                    {tr('Withdrawal Month')}: <strong>{tr('Month')} {enrollSuccess.withdrawalMonth}</strong>
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEnrollSuccess(null)}
+                className="text-[#106344] hover:underline font-semibold cursor-pointer"
+              >
+                {tr('Dismiss')}
+              </button>
             </div>
           )}
+
+          {/* Four Series Cards (clickable to filter Fixed Groups) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {seriesList.map((s) => {
+              const isSelected = seriesFilter === s.series_code;
+              return (
+                <button
+                  key={s.series_code}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => setSeriesFilter(isSelected ? '' : s.series_code)}
+                  className={`min-w-0 text-left bg-white rounded-xl p-5 sm:px-6 shadow-card transition-all cursor-pointer border ${
+                    isSelected
+                      ? 'border-[#3676B8] ring-2 ring-[#3676B8]/25'
+                      : 'border-[#E2E8F0] hover:border-[#3676B8]'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <Badge tone="navy"><span className="text-base font-semibold">{tr("Series")} {s.series_code}</span></Badge>
+                    <span className="text-sm text-slate-600">{s.duration_months} {tr("Months")}</span>
+                  </div>
+                  <div className="text-2xl font-bold text-[#182230] mt-3 tabular-nums">
+                    <CurrencyText paise={s.chit_value_paise} />
+                  </div>
+                  <div className="mt-3 pt-3 border-t border-slate-100 flex flex-wrap gap-x-2 justify-between text-sm">
+                    <span className="text-slate-600">{tr("Payout (96%)")}</span>
+                    <span className="font-semibold text-[#16865C]">
+                      <CurrencyText paise={s.payout_paise} />
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-2 justify-between text-sm mt-1.5">
+                    <span className="text-slate-600">{tr("Company Cut (4%)")}</span>
+                    <span className="font-medium text-[#182230]">
+                      <CurrencyText paise={s.company_cut_paise} />
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {seriesFilter && (
+            <Card noPadding>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm whitespace-nowrap">
+                  <thead className="bg-slate-50 text-xs text-slate-600">
+                    <tr>{['Group Name', 'Members', 'Available seats', 'Group start date', 'Status', 'Actions'].map(h =>
+                      <th className="px-3 py-3" key={h}>{tr(h)}</th>)}</tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {!tableRows.length && (
+                      <tr><td colSpan={6} className="p-6 text-center text-slate-600">{tr('No groups created in this series yet.')}</td></tr>
+                    )}
+                    {tableRows.map(group => {
+                      const used = group.member_count;
+                      const full = used >= FIXED_CAPACITY;
+                      return (
+                        <tr key={group.id} className="hover:bg-slate-50">
+                          <td className="px-3 py-3 font-semibold text-[#14243A]">
+                            <button className="text-blue-700 hover:underline" onClick={() => openMembers(group.id)}>{group.group_name}</button>
+                          </td>
+                          <td className="px-3 tabular-nums">{used > FIXED_CAPACITY ? used : used + ' / ' + FIXED_CAPACITY}</td>
+                          <td className="px-3">{group?.status === 'ACTIVE' ? Math.max(0, FIXED_CAPACITY - used) : '—'}</td>
+                          <td className="px-3">{group?.start_date ?? '—'}</td>
+                          <td className="px-3">{group.status === 'ACTIVE' && full ? tr('Full') : statusBadge(group.status)}</td>
+                          <td className="px-3 py-2">
+                            <Button size="sm" variant="secondary" onClick={() => openMembers(group.id)}>{tr('View Members')}</Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </Card>
+          )}
         </div>
-      </Card>
+      )}
+
+      {/* Disburse Payout Modal */}
+      <Modal
+        open={payoutModalOpen && Boolean(activeMemberForPayout)}
+        onClose={() => setPayoutModalOpen(false)}
+        title={tr("Record fixed chit payout")}
+        subtitle={
+          activeMemberForPayout
+            ? `${tr('Series')} ${activeMemberForPayout.series_code} · ${tr('Month')} ${activeMemberForPayout.withdrawal_month} · 96% ${tr('Payout')}`
+            : undefined
+        }
+        size="sm"
+      >
+        <form onSubmit={handleDisbursePayout} className="space-y-3.5">
+          {payoutError && <ErrorBanner message={payoutError} />}
+          {activeMemberForPayout && (
+            <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs space-y-1">
+              <div className="flex justify-between">
+                <span className="text-[#758195]">{tr("Recipient:")}</span>
+                <span className="font-semibold">{activeMemberForPayout.customer_name}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#758195]">{tr("Payout Amount:")}</span>
+                <span className="font-bold text-[#16865C]">
+                  <CurrencyText paise={activeMemberForPayout.payout_amount_paise} />
+                </span>
+              </div>
+            </div>
+          )}
+          <InputField
+            label={tr("Payout date")}
+            type="date"
+            required
+            min={payoutUnlockDate}
+            max={today}
+            value={payoutDate}
+            onChange={(e) => setPayoutDate(e.target.value)}
+          />
+          <SelectField
+            label={tr("Payout method")}
+            value={payoutMethod}
+            onChange={(e) => setPayoutMethod(e.target.value as typeof payoutMethod)}
+          >
+            <option value="BANK_TRANSFER">{tr("Bank Transfer (NEFT/RTGS/IMPS)")}</option>
+            <option value="UPI">UPI</option>
+            <option value="CHEQUE">{tr("Cheque")}</option>
+            <option value="CASH">{tr("Cash")}</option>
+            <option value="OTHER">{tr("Other")}</option>
+          </SelectField>
+          <InputField
+            label={tr("Transaction / Cheque Reference")}
+            value={payoutRef}
+            onChange={(e) => setPayoutRef(e.target.value)}
+            placeholder={tr("UTR or Cheque number")}
+          />
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <Button type="button" variant="secondary" onClick={() => setPayoutModalOpen(false)}>
+              {tr("Cancel")}
+            </Button>
+            <Button type="submit" icon={<Wallet size={16} />} loading={payoutSaving}>
+              {tr("Confirm Payout")}
+            </Button>
+          </div>
+        </form>
+      </Modal>
 
       {/* New Group Modal */}
       <Modal
         open={groupModalOpen}
         onClose={() => setGroupModalOpen(false)}
-        title="Create Fixed Chit Group"
+        title={tr("Create Fixed Chit Group")}
         size="sm"
       >
         <form onSubmit={handleCreateGroup} className="space-y-4">
           {groupError && <ErrorBanner message={groupError} />}
-          <InputField
-            label="Group Name"
-            required
-            value={groupForm.groupName}
-            onChange={(e) => setGroupForm({ ...groupForm, groupName: e.target.value })}
-            placeholder="e.g. Series A Batch 2026-01"
-          />
           <SelectField
-            label="Fixed Chit Series"
+            label={tr("Fixed Chit Series")}
             value={groupForm.seriesCode}
-            onChange={(e) => setGroupForm({ ...groupForm, seriesCode: e.target.value as FixedSeriesCode })}
+            onChange={e => {
+              const seriesCode = e.target.value as FixedSeriesCode;
+              setGroupForm({ ...groupForm, seriesCode, groupNumber: Number(unusedGroupName(seriesCode, names).slice(1)) });
+            }}
           >
-            <option value="A">Series A — ₹1,00,000 (Payout ₹96,000)</option>
-            <option value="B">Series B — ₹2,00,000 (Payout ₹1,92,000)</option>
-            <option value="C">Series C — ₹5,00,000 (Payout ₹4,80,000)</option>
-            <option value="D">Series D — ₹10,00,000 (Payout ₹9,60,000)</option>
+            {seriesList.map(s => <option key={s.series_code} value={s.series_code}>
+              {tr('Series')} {s.series_code} · {formatINR(s.chit_value_paise)}
+            </option>)}
+          </SelectField>
+          <SelectField label={tr('Group Name')} value={groupForm.groupNumber}
+            onChange={e => setGroupForm({ ...groupForm, groupNumber: Number(e.target.value) })}>
+            {availableNames.map(name => <option key={name} value={Number(name.slice(1))}>{name}</option>)}
           </SelectField>
           <InputField
-            label="Batch Start Date (Month 1)"
+            label={tr("Group start date")}
             type="date"
             required
             value={groupForm.startDate}
@@ -901,164 +851,117 @@ export function FixedChitPage() {
               className="mt-0.5 rounded border-[#CBD5E1]"
             />
             <span>
-              Enforce <strong>one customer per withdrawal month</strong> (prevents duplicate withdrawal slot allocation in this group)
+              {tr("Use separate withdrawal months for the first 19 members. Member 20 must share a month.")}
             </span>
           </label>
-          <div className="flex justify-end gap-2 pt-2">
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
             <Button type="button" variant="secondary" onClick={() => setGroupModalOpen(false)}>
-              Cancel
+              {tr("Cancel")}
             </Button>
             <Button type="submit" loading={groupSaving}>
-              Create Group
+              {tr("Create Group")}
             </Button>
           </div>
         </form>
       </Modal>
 
-      {/* Enroll Customer Modal with Live Schedule Preview */}
+      {/* Add Member Modal */}
       <Modal
         open={regModalOpen}
-        onClose={() => setRegModalOpen(false)}
-        title="Register Customer in Fixed Chit"
-        subtitle="Automatically calculates exact 20-month Before/After dues and payout preview."
-        size="xl"
+        onClose={() => { if (!regSaving) setRegModalOpen(false); }}
+        title={selectedCustomerId ? tr("Confirm") : tr("Add Member")}
+        size="sm"
       >
         <form onSubmit={handleRegisterMember} className="space-y-4">
           {regError && <ErrorBanner message={regError} />}
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-3.5">
-            <SelectField
-              label="Customer"
-              required
-              value={regForm.customerId}
-              onChange={(e) => setRegForm({ ...regForm, customerId: e.target.value })}
-            >
-              {customers.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.full_name} ({c.customer_code})
-                </option>
-              ))}
-            </SelectField>
-            <SelectField
-              label="Fixed Chit Group"
-              required
-              value={regForm.groupId}
-              onChange={(e) => setRegForm({ ...regForm, groupId: e.target.value })}
-            >
-              {groups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.group_name} (Series {g.series_code})
-                </option>
-              ))}
-            </SelectField>
-            <SelectField
-              label="Withdrawal Month (2–20)"
-              required
-              value={regForm.withdrawalMonth}
-              onChange={(e) => setRegForm({ ...regForm, withdrawalMonth: Number(e.target.value) })}
-            >
-              {Array.from({ length: 19 }, (_, i) => i + 2).map((m) => {
-                const isTaken =
-                  Boolean(selectedGroup?.enforce_unique_withdrawal_month) && takenMonths.has(m);
-                return (
-                  <option key={m} value={m} disabled={isTaken}>
-                    Month {m} {isTaken ? '(Already Allocated)' : ''}
-                  </option>
-                );
-              })}
-            </SelectField>
-            <InputField
-              label="Registration Date"
-              type="date"
-              required
-              value={regForm.registrationDate}
-              onChange={(e) => setRegForm({ ...regForm, registrationDate: e.target.value })}
-            />
-          </div>
-
-          {regPreview && (
-            <div className="space-y-3 pt-1">
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-xs">
-                <div>
-                  <div className="text-[#758195]">Payout (Month {regPreview.withdrawalMonth})</div>
-                  <div className="text-sm font-bold text-[#16865C] mt-0.5">
-                    <CurrencyText paise={regPreview.payoutPaise} />
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#758195]">Total Expected Payment</div>
-                  <div className="text-sm font-bold text-[#182230] mt-0.5">
-                    <CurrencyText paise={regPreview.totalPayablePaise} />
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#758195]">Net Customer Position</div>
-                  <div
-                    className={`text-sm font-bold mt-0.5 ${
-                      regPreview.netPositionPaise >= 0 ? 'text-[#16865C]' : 'text-[#D94B4B]'
-                    }`}
-                  >
-                    <CurrencyText paise={regPreview.netPositionPaise} showSign />
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[#758195]">Company Cut (4%)</div>
-                  <div className="text-sm font-bold text-[#14243A] mt-0.5">
-                    <CurrencyText paise={regPreview.series.companyCutPaise} />
-                  </div>
-                </div>
+          <MemberPicker kind="fixed" groupId={regForm.groupId} selected={selectedCustomerId}
+            onSelect={id => { if (!regSaving) { setSelectedCustomerId(id); setRegError(null); } }} />
+          {selectedCustomerId !== null && (
+            <>
+              <SelectField
+                label={tr("Withdrawal Month (2–20)")}
+                required
+                value={regForm.withdrawalMonth || ''}
+                onChange={(e) => setRegForm({ ...regForm, withdrawalMonth: Number(e.target.value) })}
+              >
+                {needsSharedMonth && <option disabled value="">{tr('Choose a shared month')}</option>}
+                {Array.from({ length: 19 }, (_, i) => i + 2).map((m) => {
+                  const isTaken =
+                    !needsSharedMonth && Boolean(selectedGroup?.enforce_unique_withdrawal_month) && takenMonths.has(m);
+                  return (
+                    <option key={m} value={m} disabled={isTaken}>
+                      {tr("Month")} {m} {isTaken ? tr("(Already Allocated)") : ''}
+                    </option>
+                  );
+                })}
+              </SelectField>
+              {needsSharedMonth && (
+                <p className="rounded-md bg-amber-50 p-3 text-sm text-amber-900">
+                  {tr('Month 1 is reserved. Confirming this enrollment assigns two customers to the selected withdrawal month.')}
+                </p>
+              )}
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button type="button" variant="secondary" disabled={regSaving} onClick={() => setRegModalOpen(false)}>
+                  {tr("Cancel")}
+                </Button>
+                <Button type="submit" loading={regSaving} disabled={!regForm.withdrawalMonth || regSaving}>
+                  {tr("Add Member")}
+                </Button>
               </div>
-
-              <div className="max-h-60 overflow-y-auto border border-[#E2E8F0] rounded-lg">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#758195] sticky top-0">
-                    <tr>
-                      <th className="px-3 py-2">Month</th>
-                      <th className="px-3 py-2">Due Date</th>
-                      <th className="px-3 py-2">Formula Applied</th>
-                      <th className="px-3 py-2 text-right">Monthly Due</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#E2E8F0]">
-                    {regPreview.schedule.map((row) => (
-                      <tr
-                        key={row.monthNumber}
-                        className={row.isWithdrawalMonth ? 'bg-[#3676B8]/8 font-semibold' : ''}
-                      >
-                        <td className="px-3 py-1.5">
-                          Month {row.monthNumber}
-                          {row.monthNumber === 1 && ' (Company Reserved)'}
-                          {row.isWithdrawalMonth && ' (Payout Month)'}
-                        </td>
-                        <td className="px-3 py-1.5">{row.dueDate}</td>
-                        <td className="px-3 py-1.5">
-                          <Badge tone={row.installmentType === 'BEFORE' ? 'neutral' : 'info'}>
-                            {row.installmentType}
-                          </Badge>
-                        </td>
-                        <td className="px-3 py-1.5 text-right tabular-nums">
-                          <CurrencyText paise={row.installmentPaise} />
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
+            </>
           )}
+        </form>
+      </Modal>
 
-          <div className="flex justify-end gap-2.5 pt-2">
-            <Button type="button" variant="secondary" onClick={() => setRegModalOpen(false)}>
-              Cancel
+      <Modal
+        open={Boolean(deleteTarget)}
+        onClose={() => { if (!deleteSaving) setDeleteTarget(null); }}
+        title={deleteTarget?.kind === 'group' ? tr('Delete Fixed Chit Group') : tr('Remove Fixed Chit Membership')}
+        subtitle={deleteTarget?.label}
+        size="sm"
+      >
+        <div className="space-y-4 text-xs">
+          {deleteError && <ErrorBanner message={deleteError} />}
+          <p className="text-[#475569]">
+            {deleteTarget?.kind === 'group'
+              ? tr('Groups can only be deleted when no member enrollments remain inside the group.')
+              : tr('Memberships can only be removed when no payments or payouts have been recorded against them.')}
+          </p>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button type="button" variant="secondary" disabled={deleteSaving} onClick={() => setDeleteTarget(null)}>
+              {tr('Cancel')}
             </Button>
             <Button
-              type="submit"
-              loading={regSaving}
-              icon={<TableProperties className="w-4 h-4" />}
+              type="button"
+              variant="danger"
+              loading={deleteSaving}
+              icon={<Trash2 className="w-3.5 h-3.5" />}
+              onClick={async () => {
+                if (!deleteTarget) return;
+                setDeleteSaving(true);
+                setDeleteError(null);
+                try {
+                  if (deleteTarget.kind === 'group') {
+                    await api.delete(`/api/fixed-chit/groups/${deleteTarget.id}`);
+                    setSelectedGroupId(null);
+                  } else {
+                    await api.delete(`/api/fixed-chit/memberships/${deleteTarget.id}`);
+                    setSelectedMembershipId(null);
+                    setMemberDetail(null);
+                  }
+                  setDeleteTarget(null);
+                  await loadAll();
+                } catch (err) {
+                  setDeleteError(err instanceof Error ? err.message : tr('Delete operation blocked.'));
+                } finally {
+                  setDeleteSaving(false);
+                }
+              }}
             >
-              Confirm & Generate 20 Monthly Dues
+              {tr('Confirm Delete')}
             </Button>
           </div>
-        </form>
+        </div>
       </Modal>
     </div>
   );

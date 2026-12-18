@@ -1,6 +1,16 @@
+import { billingContact } from '../../shared/billing';
+import { whatsappEnabled, sendReminder } from '../whatsapp';
+import { whatsappNumber, type ReminderDue } from '../../shared/reminders';
 import { Router } from 'express';
+import type { PoolClient } from 'pg';
 import { z } from 'zod';
-import { db, runInTransaction } from '../db/database';
+import {
+  nextPgSequenceId,
+  pgQuery,
+  pgQueryOne,
+  runPgTransaction,
+  toJsonString,
+} from '../db/postgres';
 import {
   getActorUserId,
   recordAuditLog,
@@ -11,7 +21,7 @@ import {
 
 export const paymentRouter = Router();
 
-paymentRouter.get('/', requireAuth, requirePermission('payments.view'), (req, res) => {
+paymentRouter.get('/', requireAuth, requirePermission('payments.view'), async (req, res) => {
   const search = String(req.query.search || '').trim().toLowerCase();
   const status = String(req.query.status || '').trim().toUpperCase();
   const method = String(req.query.method || '').trim().toUpperCase();
@@ -21,103 +31,251 @@ paymentRouter.get('/', requireAuth, requirePermission('payments.view'), (req, re
   const params: (string | number)[] = [];
 
   if (search) {
-    where += ` AND (LOWER(p.payment_code) LIKE ? OR LOWER(c.full_name) LIKE ? OR LOWER(c.customer_code) LIKE ? OR LOWER(COALESCE(p.transaction_ref,'')) LIKE ?)`;
-    const pat = `%${search}%`;
-    params.push(pat, pat, pat, pat);
+    params.push(`%${search}%`);
+    const pIdx = params.length;
+    where += ` AND (LOWER(p.payment_code) LIKE $${pIdx} OR LOWER(c.full_name) LIKE $${pIdx} OR LOWER(c.customer_code) LIKE $${pIdx} OR LOWER(COALESCE(p.transaction_ref,'')) LIKE $${pIdx})`;
   }
   if (status && status !== 'ALL') {
-    where += ' AND p.payment_status = ?';
     params.push(status);
+    where += ` AND p.payment_status = $${params.length}`;
   }
   if (method && method !== 'ALL') {
-    where += ' AND p.payment_method = ?';
     params.push(method);
+    where += ` AND p.payment_method = $${params.length}`;
   }
   if (category && category !== 'ALL') {
-    where += ' AND p.chit_category = ?';
     params.push(category);
+    where += ` AND p.chit_category = $${params.length}`;
   }
 
-  const payments = db
-    .prepare(
-      `SELECT p.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
-              r.id as receipt_id, r.receipt_number,
-              COALESCE(fg.group_name, bg.group_name) as group_name,
-              u.full_name as recorded_by_name
-       FROM payments p
-       JOIN customers c ON c.id = p.customer_id
-       LEFT JOIN receipts r ON r.payment_id = p.id
-       LEFT JOIN fixed_customers fc ON fc.id = p.fixed_customer_id
-       LEFT JOIN fixed_groups fg ON fg.id = fc.group_id
-       LEFT JOIN bid_members bm ON bm.id = p.bid_member_id
-       LEFT JOIN bid_group bg ON bg.id = bm.bid_group_id
-       LEFT JOIN users u ON u.id = p.recorded_by
-       ${where}
-       ORDER BY p.payment_date DESC, p.id DESC`,
-    )
-    .all(...params);
+  const payments = await pgQuery(
+    `SELECT p.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
+            r.id as receipt_id, r.receipt_number,
+            COALESCE(fg.group_name, bg.group_name) as group_name,
+            u.full_name as recorded_by_name
+     FROM payments p
+     JOIN customers c ON c.id = p.customer_id
+     LEFT JOIN receipts r ON r.payment_id = p.id
+     LEFT JOIN fixed_customers fc ON fc.id = p.fixed_customer_id
+     LEFT JOIN fixed_groups fg ON fg.id = fc.group_id
+     LEFT JOIN bid_members bm ON bm.id = p.bid_member_id
+     LEFT JOIN bid_group bg ON bg.id = bm.bid_group_id
+     LEFT JOIN users u ON u.id = p.recorded_by
+     ${where}
+     ORDER BY p.payment_date DESC, p.id DESC`,
+    params,
+  );
 
   res.json({ payments });
 });
 
-paymentRouter.get('/dues/open', requireAuth, requirePermission('payments.view'), (req, res) => {
+paymentRouter.get('/dues/open', requireAuth, requirePermission('payments.view'), async (req, res) => {
   const customerId = req.query.customerId ? Number(req.query.customerId) : null;
   const category = String(req.query.category || 'ALL').toUpperCase();
 
   const fixedRows =
     category === 'BID'
       ? []
-      : db
-          .prepare(
-            `SELECT 'FIXED' as chit_category, fd.id as due_id, fd.fixed_customer_id as membership_id,
-                    fc.membership_code, fg.group_name, fc.series_code, fd.month_number, fd.due_date,
-                    fd.installment_paise, fd.amount_paid_paise,
-                    (fd.installment_paise - fd.amount_paid_paise) as balance_paise, fd.status,
-                    c.id as customer_id, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile
-             FROM fixed_dues fd
-             JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
-             JOIN fixed_groups fg ON fg.id = fc.group_id
-             JOIN customers c ON c.id = fd.customer_id
-             WHERE fd.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE')
-               ${customerId ? 'AND fd.customer_id = ?' : ''}
-             ORDER BY fd.due_date ASC, fd.month_number ASC`,
-          )
-          .all(...(customerId ? [customerId] : []));
+      : await pgQuery(
+          `SELECT 'FIXED' as chit_category, fd.id as due_id, fd.fixed_customer_id as membership_id,
+                  fc.membership_code, fg.group_name, fc.series_code, fd.month_number, fd.due_date,
+                  fd.installment_paise, fd.amount_paid_paise,
+                  (fd.installment_paise - fd.amount_paid_paise) as balance_paise, fd.status,
+                  EXISTS (SELECT 1 FROM payments p WHERE p.fixed_due_id = fd.id AND p.payment_status = 'PENDING_VERIFICATION') AS awaiting_verification,
+                  c.id as customer_id, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile
+           FROM fixed_dues fd
+           JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
+           JOIN fixed_groups fg ON fg.id = fc.group_id
+           JOIN customers c ON c.id = fd.customer_id
+           WHERE fd.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE')
+             ${customerId ? 'AND fd.customer_id = $1' : ''}
+           ORDER BY fd.due_date ASC, fd.month_number ASC`,
+          customerId ? [customerId] : [],
+        );
 
   const bidRows =
     category === 'FIXED'
       ? []
-      : db
-          .prepare(
-            `SELECT 'BID' as chit_category, md.id as due_id, md.bid_member_id as membership_id,
-                    bm.membership_code, bg.group_name, bs.scheme_code as series_code, md.month_number, md.due_date,
-                    md.installment_paise, md.amount_paid_paise,
-                    (md.installment_paise - md.amount_paid_paise) as balance_paise, md.status,
-                    c.id as customer_id, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile
-             FROM member_dues md
-             JOIN bid_members bm ON bm.id = md.bid_member_id
-             JOIN bid_group bg ON bg.id = md.bid_group_id
-             JOIN bid_scheme bs ON bs.id = bg.scheme_id
-             JOIN customers c ON c.id = md.customer_id
-             WHERE md.status IN ('PENDING', 'PARTIALLY_PAID', 'OVERDUE', 'COMPANY_RESERVED')
-               AND (md.installment_paise - md.amount_paid_paise) > 0
-               ${customerId ? 'AND md.customer_id = ?' : ''}
-             ORDER BY md.due_date ASC, md.month_number ASC`,
-          )
-          .all(...(customerId ? [customerId] : []));
+      : await pgQuery(
+          `SELECT 'BID' as chit_category, md.id as due_id, md.bid_member_id as membership_id,
+                  bm.membership_code, bg.group_name, bs.scheme_code as series_code, md.month_number, md.due_date,
+                  md.installment_paise, md.amount_paid_paise,
+                  (md.installment_paise - md.amount_paid_paise) as balance_paise, md.status,
+                  EXISTS (SELECT 1 FROM payments p WHERE p.member_due_id = md.id AND p.payment_status = 'PENDING_VERIFICATION') AS awaiting_verification,
+                  c.id as customer_id, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile
+           FROM member_dues md
+           JOIN bid_members bm ON bm.id = md.bid_member_id
+           JOIN bid_group bg ON bg.id = md.bid_group_id
+           JOIN bid_scheme bs ON bs.id = bg.scheme_id
+           JOIN customers c ON c.id = md.customer_id
+           WHERE md.status != 'PAID' AND md.installment_paise > md.amount_paid_paise
+             ${customerId ? 'AND md.customer_id = $1' : ''}
+           ORDER BY md.due_date ASC, md.month_number ASC`,
+          customerId ? [customerId] : [],
+        );
 
-  res.json({ dues: [...fixedRows, ...bidRows] });
+  res.json({
+    dues: [...fixedRows, ...bidRows],
+    directWhatsApp: whatsappEnabled() && !req.headers['x-dev-preview'],
+  });
 });
+
+const recent = new Map<string, number>();
+paymentRouter.post(
+  '/reminders',
+  requireAuth,
+  requirePermission('payments.record'),
+  async (req: AuthenticatedRequest, res) => {
+    const parsed = z
+      .object({
+        category: z.enum(['FIXED', 'BID']),
+        id: z.number().int().positive(),
+        customer: z.number().int(),
+        balance: z.number().int().positive(),
+        mobile: z.string(),
+        tamil: z.boolean(),
+        consent: z.literal(true),
+      })
+      .safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: 'Invalid reminder' });
+    if (!whatsappEnabled() || req.headers['x-dev-preview']) {
+      return res.status(403).json({ error: 'Direct sending unavailable' });
+    }
+    const d = parsed.data;
+    const fixed = d.category === 'FIXED';
+    const source = fixed
+      ? 'fixed_dues d JOIN fixed_customers m ON m.id = d.fixed_customer_id JOIN fixed_groups g ON g.id = m.group_id'
+      : 'member_dues d JOIN bid_group g ON g.id = d.bid_group_id';
+    const row = await pgQueryOne<ReminderDue & Record<string, unknown>>(
+      `SELECT c.full_name as customer_name, c.mobile as customer_mobile, g.group_name, d.month_number,
+              d.due_date, (d.installment_paise - d.amount_paid_paise) as balance_paise
+       FROM ${source}
+       JOIN customers c ON c.id = d.customer_id
+       WHERE d.id = $1 AND c.id = $2 AND d.status != 'PAID' AND NOT EXISTS (
+         SELECT 1 FROM payments WHERE ${fixed ? 'fixed_due_id' : 'member_due_id'} = d.id AND payment_status = 'PENDING_VERIFICATION'
+       )`,
+      [d.id, d.customer],
+    );
+    if (!row || row.balance_paise !== d.balance || row.customer_mobile !== d.mobile || !whatsappNumber(d.mobile)) {
+      return res
+        .status(409)
+        .json({ error: 'Check the balance, mobile and pending verification before sending.' });
+    }
+    const key = d.category + d.id;
+    for (const [k, until] of recent) if (until < Date.now()) recent.delete(k);
+    if (recent.has(key)) return res.status(429).json({ error: 'Wait a minute before sending again.' });
+    recent.set(key, Date.now() + 60_000);
+    try {
+      await sendReminder(row, d.tamil);
+    } catch {
+      return res.status(502).json({ error: 'WhatsApp did not confirm the request. Check before retrying.' });
+    }
+    await recordAuditLog({
+      user: req.user,
+      action: 'WHATSAPP_REMINDER',
+      entityType: fixed ? 'fixed_dues' : 'member_dues',
+      entityId: d.id,
+      details: { customerId: d.customer },
+      ipAddress: req.ip,
+    });
+    res.json({ ok: true });
+  },
+);
+
+async function createReceiptForPayment(
+  params: {
+    paymentId: number;
+    customerId: number;
+    chitCategory: 'FIXED' | 'BID';
+    groupName: string;
+    monthNumber: number;
+    amountPaise: number;
+    remainingOutstandingPaise: number;
+    paymentMethod: string;
+    transactionRef: string | null;
+    issuedDate: string;
+    issuedBy: number | null;
+  },
+  client: PoolClient,
+) {
+  const settings = await pgQueryOne<{
+    receipt_prefix: string;
+    company_name: string;
+    address: string;
+    phone: string;
+    email: string;
+    receipt_footer_note: string;
+  }>(
+    'SELECT receipt_prefix, company_name, address, phone, email, receipt_footer_note FROM company_settings LIMIT 1',
+    [],
+    client,
+  );
+  const customer = await pgQueryOne<{
+    customer_code: string;
+    full_name: string;
+    mobile: string;
+    address: string;
+  }>('SELECT customer_code, full_name, mobile, address FROM customers WHERE id = $1', [params.customerId], client);
+
+  const receiptId = await nextPgSequenceId('receipts', 'id', client);
+  const prefix = settings?.receipt_prefix || 'RCP';
+  const year = params.issuedDate.slice(0, 4);
+  const receiptNumber = `${prefix}-${year}-${String(receiptId).padStart(5, '0')}`;
+
+  const snapshot = {
+    company: settings,
+    customer,
+    chitCategory: params.chitCategory,
+    groupName: params.groupName,
+    monthNumber: params.monthNumber,
+    amountPaise: params.amountPaise,
+    remainingOutstandingPaise: params.remainingOutstandingPaise,
+    paymentMethod: params.paymentMethod,
+    transactionRef: params.transactionRef,
+    issuedDate: params.issuedDate,
+  };
+
+  const receiptRow = await pgQueryOne<Record<string, unknown>>(
+    `INSERT INTO receipts (
+      id, receipt_number, payment_id, customer_id, chit_category, group_name, month_number,
+      amount_paise, remaining_outstanding_paise, payment_method, transaction_ref,
+      issued_date, issued_by, snapshot_json
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)
+    RETURNING *`,
+    [
+      receiptId,
+      receiptNumber,
+      params.paymentId,
+      params.customerId,
+      params.chitCategory,
+      params.groupName,
+      params.monthNumber,
+      params.amountPaise,
+      params.remainingOutstandingPaise,
+      params.paymentMethod,
+      params.transactionRef,
+      params.issuedDate,
+      params.issuedBy,
+      JSON.stringify(snapshot),
+    ],
+    client,
+  );
+
+  return receiptRow
+    ? { ...receiptRow, snapshot_json: toJsonString(receiptRow.snapshot_json, '{}') }
+    : receiptRow;
+}
 
 paymentRouter.post(
   '/',
   requireAuth,
   requirePermission('payments.record'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
       chitCategory: z.enum(['FIXED', 'BID']),
       dueId: z.number().int().positive(),
       amountPaise: z.number().int().positive(),
+      settleFixedBalance: z.boolean().optional(),
       paymentMethod: z.enum(['CASH', 'UPI', 'BANK_TRANSFER', 'CHEQUE', 'OTHER']),
       paymentStatus: z.enum(['COMPLETED', 'PENDING_VERIFICATION']).default('COMPLETED'),
       paymentDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -133,36 +291,36 @@ paymentRouter.post(
     }
 
     const d = parsed.data;
-
-    // Prevent accidental duplicate payment submission via idempotency key or identical transaction ref
-    if (d.idempotencyKey) {
-      const existingIdem = db
-        .prepare('SELECT id, payment_code FROM payments WHERE idempotency_key = ?')
-        .get(d.idempotencyKey) as { id: number; payment_code: string } | undefined;
-      if (existingIdem) {
-        res.status(409).json({
-          error: `Duplicate submission prevented (already recorded as ${existingIdem.payment_code}).`,
-        });
-        return;
-      }
-    }
-
-    if (d.transactionRef && d.transactionRef.trim()) {
-      const dupRef = db
-        .prepare(
-          `SELECT payment_code FROM payments WHERE transaction_ref = ? AND payment_status != 'REVERSED'`,
-        )
-        .get(d.transactionRef.trim()) as { payment_code: string } | undefined;
-      if (dupRef) {
-        res.status(409).json({
-          error: `Transaction reference "${d.transactionRef.trim()}" is already linked to ${dupRef.payment_code}.`,
-        });
-        return;
-      }
-    }
+    const trimmedRef = d.transactionRef && d.transactionRef.trim() ? d.transactionRef.trim() : null;
 
     try {
-      const outcome = runInTransaction(() => {
+      const outcome = await runPgTransaction(async (client) => {
+        if (d.idempotencyKey) {
+          const existingIdem = await pgQueryOne<{ id: number; payment_code: string }>(
+            'SELECT id, payment_code FROM payments WHERE idempotency_key = $1',
+            [d.idempotencyKey],
+            client,
+          );
+          if (existingIdem) {
+            return {
+              conflictError: `Duplicate submission prevented (already recorded as ${existingIdem.payment_code}).`,
+            };
+          }
+        }
+
+        if (trimmedRef) {
+          const dupRef = await pgQueryOne<{ payment_code: string }>(
+            `SELECT payment_code FROM payments WHERE transaction_ref = $1 AND payment_status != 'REVERSED'`,
+            [trimmedRef],
+            client,
+          );
+          if (dupRef) {
+            return {
+              conflictError: `Transaction reference "${trimmedRef}" is already linked to ${dupRef.payment_code}.`,
+            };
+          }
+        }
+
         let customerId: number;
         let monthNumber: number;
         let groupName: string;
@@ -173,29 +331,40 @@ paymentRouter.post(
         let remainingAfterPaise = 0;
 
         if (d.chitCategory === 'FIXED') {
-          const due = db
-            .prepare(
-              `SELECT fd.*, fg.group_name
-               FROM fixed_dues fd
-               JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
-               JOIN fixed_groups fg ON fg.id = fc.group_id
-               WHERE fd.id = ?`,
-            )
-            .get(d.dueId) as
-            | {
-                id: number;
-                fixed_customer_id: number;
-                customer_id: number;
-                month_number: number;
-                installment_paise: number;
-                amount_paid_paise: number;
-                status: string;
-                group_name: string;
-              }
-            | undefined;
+          const due = await pgQueryOne<{
+            id: number;
+            fixed_customer_id: number;
+            customer_id: number;
+            month_number: number;
+            installment_paise: number;
+            amount_paid_paise: number;
+            status: string;
+            group_name: string;
+          }>(
+            `SELECT fd.*, fg.group_name
+             FROM fixed_dues fd
+             JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
+             JOIN fixed_groups fg ON fg.id = fc.group_id
+             WHERE fd.id = $1
+             FOR UPDATE OF fd`,
+            [d.dueId],
+            client,
+          );
 
           if (!due) throw new Error('Fixed Chit due record not found.');
           const openBalance = due.installment_paise - due.amount_paid_paise;
+          if (d.settleFixedBalance) {
+            const eligible = await pgQueryOne(
+              `SELECT 1 FROM fixed_customers c JOIN fixed_groups g ON g.id = c.group_id
+               WHERE c.id = $1 AND c.membership_status = 'ACTIVE' AND g.status = 'ACTIVE'
+                 AND NOT EXISTS (SELECT 1 FROM payments WHERE fixed_due_id = $2 AND payment_status = 'PENDING_VERIFICATION')`,
+              [due.fixed_customer_id, due.id],
+              client,
+            );
+            if (!eligible || d.amountPaise !== openBalance) {
+              throw new Error('Payment status changed. Check the latest balance.');
+            }
+          }
           if (openBalance <= 0) throw new Error('This Fixed Chit month is already fully paid.');
           if (d.amountPaise > openBalance) {
             throw new Error(
@@ -212,38 +381,38 @@ paymentRouter.post(
           if (d.paymentStatus === 'COMPLETED') {
             const newPaid = due.amount_paid_paise + d.amountPaise;
             const newStatus = newPaid >= due.installment_paise ? 'PAID' : 'PARTIALLY_PAID';
-            db.prepare(
-              `UPDATE fixed_dues SET amount_paid_paise = ?, status = ?, updated_at = datetime('now') WHERE id = ?`,
-            ).run(newPaid, newStatus, due.id);
+            await client.query(
+              `UPDATE fixed_dues SET amount_paid_paise = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+              [newPaid, newStatus, due.id],
+            );
           }
 
-          const totalRemainingRow = db
-            .prepare(
-              `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem
-               FROM fixed_dues WHERE fixed_customer_id = ?`,
-            )
-            .get(due.fixed_customer_id) as { rem: number };
-          remainingAfterPaise = totalRemainingRow.rem;
+          const totalRemainingRow = await pgQueryOne<{ rem: number }>(
+            `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem
+             FROM fixed_dues WHERE fixed_customer_id = $1`,
+            [due.fixed_customer_id],
+            client,
+          );
+          remainingAfterPaise = totalRemainingRow?.rem ?? 0;
         } else {
-          const due = db
-            .prepare(
-              `SELECT md.*, bg.group_name
-               FROM member_dues md
-               JOIN bid_group bg ON bg.id = md.bid_group_id
-               WHERE md.id = ?`,
-            )
-            .get(d.dueId) as
-            | {
-                id: number;
-                bid_member_id: number;
-                customer_id: number;
-                month_number: number;
-                installment_paise: number;
-                amount_paid_paise: number;
-                status: string;
-                group_name: string;
-              }
-            | undefined;
+          const due = await pgQueryOne<{
+            id: number;
+            bid_member_id: number;
+            customer_id: number;
+            month_number: number;
+            installment_paise: number;
+            amount_paid_paise: number;
+            status: string;
+            group_name: string;
+          }>(
+            `SELECT md.*, bg.group_name
+             FROM member_dues md
+             JOIN bid_group bg ON bg.id = md.bid_group_id
+             WHERE md.id = $1
+             FOR UPDATE OF md`,
+            [d.dueId],
+            client,
+          );
 
           if (!due) throw new Error('Bid Chit due record not found.');
           const openBalance = due.installment_paise - due.amount_paid_paise;
@@ -263,35 +432,34 @@ paymentRouter.post(
           if (d.paymentStatus === 'COMPLETED') {
             const newPaid = due.amount_paid_paise + d.amountPaise;
             const newStatus = newPaid >= due.installment_paise ? 'PAID' : 'PARTIALLY_PAID';
-            db.prepare(
-              `UPDATE member_dues SET amount_paid_paise = ?, status = ?, updated_at = datetime('now') WHERE id = ?`,
-            ).run(newPaid, newStatus, due.id);
+            await client.query(
+              `UPDATE member_dues SET amount_paid_paise = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+              [newPaid, newStatus, due.id],
+            );
           }
 
-          const totalRemainingRow = db
-            .prepare(
-              `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem
-               FROM member_dues WHERE bid_member_id = ?`,
-            )
-            .get(due.bid_member_id) as { rem: number };
-          remainingAfterPaise = totalRemainingRow.rem;
+          const totalRemainingRow = await pgQueryOne<{ rem: number }>(
+            `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem
+             FROM member_dues WHERE bid_member_id = $1`,
+            [due.bid_member_id],
+            client,
+          );
+          remainingAfterPaise = totalRemainingRow?.rem ?? 0;
         }
 
-        const maxPayRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM payments').get() as {
-          maxId: number;
-        };
-        const paymentCode = `PAY-${String(maxPayRow.maxId + 1).padStart(5, '0')}`;
+        const paymentId = await nextPgSequenceId('payments', 'id', client);
+        const paymentCode = `PAY-${String(paymentId).padStart(5, '0')}`;
 
-        const insertPay = db
-          .prepare(
-            `INSERT INTO payments (
-              payment_code, idempotency_key, customer_id, chit_category,
-              fixed_customer_id, fixed_due_id, bid_member_id, member_due_id,
-              month_number, amount_paise, payment_method, payment_status,
-              payment_date, transaction_ref, notes, recorded_by, verified_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
+        const paymentRow = await pgQueryOne(
+          `INSERT INTO payments (
+            id, payment_code, idempotency_key, customer_id, chit_category,
+            fixed_customer_id, fixed_due_id, bid_member_id, member_due_id,
+            month_number, amount_paise, payment_method, payment_status,
+            payment_date, transaction_ref, notes, recorded_by, verified_by
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+          RETURNING *`,
+          [
+            paymentId,
             paymentCode,
             d.idempotencyKey || null,
             customerId,
@@ -305,157 +473,98 @@ paymentRouter.post(
             d.paymentMethod,
             d.paymentStatus,
             d.paymentDate,
-            d.transactionRef ? d.transactionRef.trim() : null,
+            trimmedRef,
             d.notes ? d.notes.trim() : null,
             getActorUserId(req.user),
             d.paymentStatus === 'COMPLETED' ? getActorUserId(req.user) : null,
-          );
-
-        const paymentId = Number(insertPay.lastInsertRowid);
+          ],
+          client,
+        );
 
         let receipt: unknown = null;
         if (d.paymentStatus === 'COMPLETED') {
-          receipt = createReceiptForPayment({
-            paymentId,
-            customerId,
-            chitCategory: d.chitCategory,
-            groupName,
-            monthNumber,
-            amountPaise: d.amountPaise,
-            remainingOutstandingPaise: remainingAfterPaise,
-            paymentMethod: d.paymentMethod,
-            transactionRef: d.transactionRef ? d.transactionRef.trim() : null,
-            issuedDate: d.paymentDate,
-            issuedBy: getActorUserId(req.user),
-          });
+          receipt = await createReceiptForPayment(
+            {
+              paymentId,
+              customerId,
+              chitCategory: d.chitCategory,
+              groupName,
+              monthNumber,
+              amountPaise: d.amountPaise,
+              remainingOutstandingPaise: remainingAfterPaise,
+              paymentMethod: d.paymentMethod,
+              transactionRef: trimmedRef,
+              issuedDate: d.paymentDate,
+              issuedBy: getActorUserId(req.user),
+            },
+            client,
+          );
 
-          const customerRow = db
-            .prepare('SELECT full_name FROM customers WHERE id = ?')
-            .get(customerId) as { full_name: string };
+          const customerRow = await pgQueryOne<{ full_name: string }>(
+            'SELECT full_name FROM customers WHERE id = $1',
+            [customerId],
+            client,
+          );
 
-          db.prepare(
+          await client.query(
             `INSERT INTO notifications (type, title, message, severity, related_entity_type, related_entity_id)
-             VALUES ('PAYMENT_CONFIRMATION', ?, ?, 'SUCCESS', 'payments', ?)`,
-          ).run(
-            `Payment Received (${paymentCode})`,
-            `${customerRow.full_name} paid ₹${(d.amountPaise / 100).toLocaleString('en-IN')} for ${groupName} (Month ${monthNumber}).`,
-            paymentId,
+             VALUES ('PAYMENT_CONFIRMATION', $1, $2, 'SUCCESS', 'payments', $3)`,
+            [
+              `Payment Received (${paymentCode})`,
+              `${customerRow?.full_name || 'Customer'} paid ₹${(d.amountPaise / 100).toLocaleString('en-IN')} for ${groupName} (Month ${monthNumber}).`,
+              paymentId,
+            ],
           );
         }
 
-        return { paymentId, receipt };
+        await recordAuditLog(
+          {
+            user: req.user,
+            action: 'PAYMENT_RECORDED',
+            entityType: 'payments',
+            entityId: paymentId,
+            details: {
+              chitCategory: d.chitCategory,
+              dueId: d.dueId,
+              amountPaise: d.amountPaise,
+              paymentMethod: d.paymentMethod,
+              paymentStatus: d.paymentStatus,
+            },
+            ipAddress: req.ip,
+          },
+          client,
+        );
+
+        return { payment: paymentRow, receipt };
       });
 
-      const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(outcome.paymentId);
-      recordAuditLog({
-        user: req.user,
-        action: 'PAYMENT_RECORDED',
-        entityType: 'payments',
-        entityId: outcome.paymentId,
-        details: {
-          chitCategory: d.chitCategory,
-          dueId: d.dueId,
-          amountPaise: d.amountPaise,
-          paymentMethod: d.paymentMethod,
-          paymentStatus: d.paymentStatus,
-        },
-        ipAddress: req.ip,
-      });
+      if ('conflictError' in outcome && outcome.conflictError) {
+        res.status(409).json({ error: outcome.conflictError });
+        return;
+      }
 
-      res.status(201).json({ payment, receipt: outcome.receipt });
+      res.status(201).json({ payment: outcome.payment, receipt: outcome.receipt });
     } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === '23505') {
+        res.status(409).json({ error: 'Duplicate payment or transaction reference prevented.' });
+        return;
+      }
       res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to record payment' });
     }
   },
 );
 
-function createReceiptForPayment(params: {
-  paymentId: number;
-  customerId: number;
-  chitCategory: 'FIXED' | 'BID';
-  groupName: string;
-  monthNumber: number;
-  amountPaise: number;
-  remainingOutstandingPaise: number;
-  paymentMethod: string;
-  transactionRef: string | null;
-  issuedDate: string;
-  issuedBy: number | null;
-}) {
-  const settings = db
-    .prepare('SELECT receipt_prefix, company_name, address, phone, email, receipt_footer_note FROM company_settings LIMIT 1')
-    .get() as {
-    receipt_prefix: string;
-    company_name: string;
-    address: string;
-    phone: string;
-    email: string;
-    receipt_footer_note: string;
-  };
-  const customer = db
-    .prepare('SELECT customer_code, full_name, mobile, address FROM customers WHERE id = ?')
-    .get(params.customerId) as {
-    customer_code: string;
-    full_name: string;
-    mobile: string;
-    address: string;
-  };
-
-  const maxRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM receipts').get() as {
-    maxId: number;
-  };
-  const prefix = settings?.receipt_prefix || 'RCP';
-  const year = params.issuedDate.slice(0, 4);
-  const receiptNumber = `${prefix}-${year}-${String(maxRow.maxId + 1).padStart(5, '0')}`;
-
-  const snapshot = {
-    company: settings,
-    customer,
-    chitCategory: params.chitCategory,
-    groupName: params.groupName,
-    monthNumber: params.monthNumber,
-    amountPaise: params.amountPaise,
-    remainingOutstandingPaise: params.remainingOutstandingPaise,
-    paymentMethod: params.paymentMethod,
-    transactionRef: params.transactionRef,
-    issuedDate: params.issuedDate,
-  };
-
-  const resInsert = db
-    .prepare(
-      `INSERT INTO receipts (
-        receipt_number, payment_id, customer_id, chit_category, group_name, month_number,
-        amount_paise, remaining_outstanding_paise, payment_method, transaction_ref,
-        issued_date, issued_by, snapshot_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      receiptNumber,
-      params.paymentId,
-      params.customerId,
-      params.chitCategory,
-      params.groupName,
-      params.monthNumber,
-      params.amountPaise,
-      params.remainingOutstandingPaise,
-      params.paymentMethod,
-      params.transactionRef,
-      params.issuedDate,
-      params.issuedBy,
-      JSON.stringify(snapshot),
-    );
-
-  return db.prepare('SELECT * FROM receipts WHERE id = ?').get(Number(resInsert.lastInsertRowid));
-}
-
 paymentRouter.patch(
   '/:id/verify',
   requireAuth,
   requirePermission('payments.verify'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const paymentId = Number(req.params.id);
-    const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(paymentId) as
-      | {
+
+    try {
+      const outcome = await runPgTransaction(async (client) => {
+        const payment = await pgQueryOne<{
           id: number;
           customer_id: number;
           chit_category: 'FIXED' | 'BID';
@@ -469,114 +578,125 @@ paymentRouter.patch(
           payment_status: string;
           payment_date: string;
           transaction_ref: string | null;
+        }>('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId], client);
+
+        if (!payment) {
+          return { errorStatus: 404, error: 'Payment not found' };
         }
-      | undefined;
+        if (payment.payment_status !== 'PENDING_VERIFICATION') {
+          return { errorStatus: 400, error: 'Only pending-verification payments can be verified.' };
+        }
 
-    if (!payment) {
-      res.status(404).json({ error: 'Payment not found' });
-      return;
-    }
-    if (payment.payment_status !== 'PENDING_VERIFICATION') {
-      res.status(400).json({ error: 'Only pending-verification payments can be verified.' });
-      return;
-    }
-
-    try {
-      const receipt = runInTransaction(() => {
         let groupName = '';
         let remainingAfterPaise = 0;
 
         if (payment.chit_category === 'FIXED' && payment.fixed_due_id) {
-          const due = db
-            .prepare(
-              `SELECT fd.*, fg.group_name FROM fixed_dues fd
-               JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
-               JOIN fixed_groups fg ON fg.id = fc.group_id
-               WHERE fd.id = ?`,
-            )
-            .get(payment.fixed_due_id) as {
+          const due = await pgQueryOne<{
             id: number;
             fixed_customer_id: number;
             installment_paise: number;
             amount_paid_paise: number;
             group_name: string;
-          };
+          }>(
+            `SELECT fd.*, fg.group_name FROM fixed_dues fd
+             JOIN fixed_customers fc ON fc.id = fd.fixed_customer_id
+             JOIN fixed_groups fg ON fg.id = fc.group_id
+             WHERE fd.id = $1 FOR UPDATE OF fd`,
+            [payment.fixed_due_id],
+            client,
+          );
+          if (!due) throw new Error('Fixed Chit due record not found.');
           const openBal = due.installment_paise - due.amount_paid_paise;
           if (payment.amount_paise > openBal) {
             throw new Error('Payment exceeds remaining open balance on this due.');
           }
           const newPaid = due.amount_paid_paise + payment.amount_paise;
-          db.prepare(
-            `UPDATE fixed_dues SET amount_paid_paise = ?, status = ?, updated_at = datetime('now') WHERE id = ?`,
-          ).run(newPaid, newPaid >= due.installment_paise ? 'PAID' : 'PARTIALLY_PAID', due.id);
+          await client.query(
+            `UPDATE fixed_dues SET amount_paid_paise = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+            [newPaid, newPaid >= due.installment_paise ? 'PAID' : 'PARTIALLY_PAID', due.id],
+          );
           groupName = due.group_name;
-          remainingAfterPaise = (
-            db
-              .prepare(
-                `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem FROM fixed_dues WHERE fixed_customer_id = ?`,
-              )
-              .get(due.fixed_customer_id) as { rem: number }
-          ).rem;
+          const remRow = await pgQueryOne<{ rem: number }>(
+            `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem FROM fixed_dues WHERE fixed_customer_id = $1`,
+            [due.fixed_customer_id],
+            client,
+          );
+          remainingAfterPaise = remRow?.rem ?? 0;
         } else if (payment.chit_category === 'BID' && payment.member_due_id) {
-          const due = db
-            .prepare(
-              `SELECT md.*, bg.group_name FROM member_dues md
-               JOIN bid_group bg ON bg.id = md.bid_group_id
-               WHERE md.id = ?`,
-            )
-            .get(payment.member_due_id) as {
+          const due = await pgQueryOne<{
             id: number;
             bid_member_id: number;
             installment_paise: number;
             amount_paid_paise: number;
             group_name: string;
-          };
+          }>(
+            `SELECT md.*, bg.group_name FROM member_dues md
+             JOIN bid_group bg ON bg.id = md.bid_group_id
+             WHERE md.id = $1 FOR UPDATE OF md`,
+            [payment.member_due_id],
+            client,
+          );
+          if (!due) throw new Error('Bid Chit due record not found.');
           const openBal = due.installment_paise - due.amount_paid_paise;
           if (payment.amount_paise > openBal) {
             throw new Error('Payment exceeds remaining open balance on this due.');
           }
           const newPaid = due.amount_paid_paise + payment.amount_paise;
-          db.prepare(
-            `UPDATE member_dues SET amount_paid_paise = ?, status = ?, updated_at = datetime('now') WHERE id = ?`,
-          ).run(newPaid, newPaid >= due.installment_paise ? 'PAID' : 'PARTIALLY_PAID', due.id);
+          await client.query(
+            `UPDATE member_dues SET amount_paid_paise = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+            [newPaid, newPaid >= due.installment_paise ? 'PAID' : 'PARTIALLY_PAID', due.id],
+          );
           groupName = due.group_name;
-          remainingAfterPaise = (
-            db
-              .prepare(
-                `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem FROM member_dues WHERE bid_member_id = ?`,
-              )
-              .get(due.bid_member_id) as { rem: number }
-          ).rem;
+          const remRow = await pgQueryOne<{ rem: number }>(
+            `SELECT COALESCE(SUM(installment_paise - amount_paid_paise), 0) as rem FROM member_dues WHERE bid_member_id = $1`,
+            [due.bid_member_id],
+            client,
+          );
+          remainingAfterPaise = remRow?.rem ?? 0;
         }
 
-        db.prepare(
-          `UPDATE payments SET payment_status = 'COMPLETED', verified_by = ?, updated_at = datetime('now') WHERE id = ?`,
-        ).run(getActorUserId(req.user), payment.id);
+        await client.query(
+          `UPDATE payments SET payment_status = 'COMPLETED', verified_by = $1, updated_at = NOW() WHERE id = $2`,
+          [getActorUserId(req.user), payment.id],
+        );
 
-        return createReceiptForPayment({
-          paymentId: payment.id,
-          customerId: payment.customer_id,
-          chitCategory: payment.chit_category,
-          groupName,
-          monthNumber: payment.month_number,
-          amountPaise: payment.amount_paise,
-          remainingOutstandingPaise: remainingAfterPaise,
-          paymentMethod: payment.payment_method,
-          transactionRef: payment.transaction_ref,
-          issuedDate: payment.payment_date,
-          issuedBy: getActorUserId(req.user),
-        });
+        const receipt = await createReceiptForPayment(
+          {
+            paymentId: payment.id,
+            customerId: payment.customer_id,
+            chitCategory: payment.chit_category,
+            groupName,
+            monthNumber: payment.month_number,
+            amountPaise: payment.amount_paise,
+            remainingOutstandingPaise: remainingAfterPaise,
+            paymentMethod: payment.payment_method,
+            transactionRef: payment.transaction_ref,
+            issuedDate: payment.payment_date,
+            issuedBy: getActorUserId(req.user),
+          },
+          client,
+        );
+
+        await recordAuditLog(
+          {
+            user: req.user,
+            action: 'PAYMENT_VERIFIED',
+            entityType: 'payments',
+            entityId: paymentId,
+            ipAddress: req.ip,
+          },
+          client,
+        );
+
+        return { receipt };
       });
 
-      recordAuditLog({
-        user: req.user,
-        action: 'PAYMENT_VERIFIED',
-        entityType: 'payments',
-        entityId: paymentId,
-        ipAddress: req.ip,
-      });
+      if ('error' in outcome) {
+        res.status(outcome.errorStatus!).json({ error: outcome.error });
+        return;
+      }
 
-      res.json({ ok: true, receipt });
+      res.json({ ok: true, receipt: outcome.receipt });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Verification failed' });
     }
@@ -587,7 +707,7 @@ paymentRouter.post(
   '/:id/reverse',
   requireAuth,
   requirePermission('payments.reverse'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const paymentId = Number(req.params.id);
     const schema = z.object({ reason: z.string().min(5).max(500) });
     const parsed = schema.safeParse(req.body);
@@ -596,78 +716,90 @@ paymentRouter.post(
       return;
     }
 
-    const payment = db.prepare('SELECT * FROM payments WHERE id = ?').get(paymentId) as
-      | {
-          id: number;
-          chit_category: 'FIXED' | 'BID';
-          fixed_due_id: number | null;
-          member_due_id: number | null;
-          amount_paise: number;
-          payment_status: string;
-        }
-      | undefined;
+    const outcome = await runPgTransaction(async (client) => {
+      const payment = await pgQueryOne<{
+        id: number;
+        chit_category: 'FIXED' | 'BID';
+        fixed_due_id: number | null;
+        member_due_id: number | null;
+        amount_paise: number;
+        payment_status: string;
+      }>('SELECT * FROM payments WHERE id = $1 FOR UPDATE', [paymentId], client);
 
-    if (!payment) {
-      res.status(404).json({ error: 'Payment not found' });
-      return;
-    }
-    if (payment.payment_status === 'REVERSED') {
-      res.status(400).json({ error: 'Payment has already been reversed.' });
-      return;
-    }
+      if (!payment) {
+        return { errorStatus: 404, error: 'Payment not found' };
+      }
+      if (payment.payment_status === 'REVERSED') {
+        return { errorStatus: 400, error: 'Payment has already been reversed.' };
+      }
 
-    runInTransaction(() => {
       if (payment.payment_status === 'COMPLETED') {
         if (payment.chit_category === 'FIXED' && payment.fixed_due_id) {
-          const due = db
-            .prepare('SELECT amount_paid_paise FROM fixed_dues WHERE id = ?')
-            .get(payment.fixed_due_id) as { amount_paid_paise: number };
-          const restoredPaid = Math.max(0, due.amount_paid_paise - payment.amount_paise);
-          db.prepare(
-            `UPDATE fixed_dues SET amount_paid_paise = ?, status = ?, updated_at = datetime('now') WHERE id = ?`,
-          ).run(restoredPaid, restoredPaid > 0 ? 'PARTIALLY_PAID' : 'PENDING', payment.fixed_due_id);
+          const due = await pgQueryOne<{ amount_paid_paise: number }>(
+            'SELECT amount_paid_paise FROM fixed_dues WHERE id = $1 FOR UPDATE',
+            [payment.fixed_due_id],
+            client,
+          );
+          const restoredPaid = Math.max(0, (due?.amount_paid_paise ?? 0) - payment.amount_paise);
+          await client.query(
+            `UPDATE fixed_dues SET amount_paid_paise = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+            [restoredPaid, restoredPaid > 0 ? 'PARTIALLY_PAID' : 'PENDING', payment.fixed_due_id],
+          );
         } else if (payment.chit_category === 'BID' && payment.member_due_id) {
-          const due = db
-            .prepare('SELECT amount_paid_paise FROM member_dues WHERE id = ?')
-            .get(payment.member_due_id) as { amount_paid_paise: number };
-          const restoredPaid = Math.max(0, due.amount_paid_paise - payment.amount_paise);
-          db.prepare(
-            `UPDATE member_dues SET amount_paid_paise = ?, status = ?, updated_at = datetime('now') WHERE id = ?`,
-          ).run(restoredPaid, restoredPaid > 0 ? 'PARTIALLY_PAID' : 'PENDING', payment.member_due_id);
+          const due = await pgQueryOne<{ amount_paid_paise: number }>(
+            'SELECT amount_paid_paise FROM member_dues WHERE id = $1 FOR UPDATE',
+            [payment.member_due_id],
+            client,
+          );
+          const restoredPaid = Math.max(0, (due?.amount_paid_paise ?? 0) - payment.amount_paise);
+          await client.query(
+            `UPDATE member_dues SET amount_paid_paise = $1, status = $2, updated_at = NOW() WHERE id = $3`,
+            [restoredPaid, restoredPaid > 0 ? 'PARTIALLY_PAID' : 'PENDING', payment.member_due_id],
+          );
         }
       }
 
-      db.prepare(
-        `UPDATE payments SET payment_status = 'REVERSED', reversal_reason = ?, updated_at = datetime('now') WHERE id = ?`,
-      ).run(parsed.data.reason.trim(), payment.id);
+      await client.query(
+        `UPDATE payments SET payment_status = 'REVERSED', reversal_reason = $1, updated_at = NOW() WHERE id = $2`,
+        [parsed.data.reason.trim(), payment.id],
+      );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'PAYMENT_REVERSED',
+          entityType: 'payments',
+          entityId: paymentId,
+          details: { reason: parsed.data.reason.trim(), amountPaise: payment.amount_paise },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { ok: true };
     });
 
-    recordAuditLog({
-      user: req.user,
-      action: 'PAYMENT_REVERSED',
-      entityType: 'payments',
-      entityId: paymentId,
-      details: { reason: parsed.data.reason.trim(), amountPaise: payment.amount_paise },
-      ipAddress: req.ip,
-    });
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
 
     res.json({ ok: true });
   },
 );
 
-paymentRouter.get('/receipts', requireAuth, requirePermission('receipts.view'), (req, res) => {
+paymentRouter.get('/receipts', requireAuth, requirePermission('receipts.view'), async (req, res) => {
   const search = String(req.query.search || '').trim().toLowerCase();
   let where = 'WHERE 1=1';
   const params: string[] = [];
 
   if (search) {
-    where += ` AND (LOWER(r.receipt_number) LIKE ? OR LOWER(c.full_name) LIKE ? OR LOWER(c.customer_code) LIKE ? OR LOWER(r.group_name) LIKE ?)`;
-    const pat = `%${search}%`;
-    params.push(pat, pat, pat, pat);
+    params.push(`%${search}%`);
+    where += ` AND (LOWER(r.receipt_number) LIKE $1 OR LOWER(c.full_name) LIKE $1 OR LOWER(c.customer_code) LIKE $1 OR LOWER(r.group_name) LIKE $1)`;
   }
 
-  const receipts = db
-    .prepare(
+  const receipts = (
+    await pgQuery<Record<string, unknown>>(
       `SELECT r.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
               p.payment_code, p.payment_status
        FROM receipts r
@@ -675,30 +807,208 @@ paymentRouter.get('/receipts', requireAuth, requirePermission('receipts.view'), 
        JOIN payments p ON p.id = r.payment_id
        ${where}
        ORDER BY r.id DESC`,
+      params,
     )
-    .all(...params);
+  ).map((row) => ({
+    ...row,
+    snapshot_json: toJsonString(row.snapshot_json, '{}'),
+  }));
 
   res.json({ receipts });
 });
 
-paymentRouter.get('/receipts/:id', requireAuth, requirePermission('receipts.view'), (req, res) => {
+async function statement(category: string, memberId: number, month: number) {
+  const fixed = category === 'FIXED';
+  const key = fixed ? 'fixed_customer_id' : 'bid_member_id';
+  const dues = await pgQuery<{ month_number: number; balance: number }>(
+    `SELECT month_number, (installment_paise - amount_paid_paise) AS balance
+     FROM ${fixed ? 'fixed_dues' : 'member_dues'} WHERE ${key} = $1 AND month_number <= $2`,
+    [memberId, month],
+  );
+  const rows = await pgQuery<{ month_number: number } & Record<string, unknown>>(
+    `SELECT p.month_number, r.receipt_number, p.payment_date, p.payment_method,
+            p.amount_paise, p.payment_status
+     FROM payments p
+     JOIN receipts r ON r.payment_id = p.id
+     WHERE p.${key} = $1 AND p.chit_category = $2 AND p.month_number <= $3
+     ORDER BY p.month_number, p.payment_date, r.id`,
+    [memberId, category, month],
+  );
+  const history: { month_number: number; payment_status?: string; amount_paise?: number }[] = [];
+  for (let n = 1; n <= month; n++) {
+    const payments = rows.filter((r) => r.month_number === n);
+    history.push(...payments);
+    const due = dues.find((d) => d.month_number === n);
+    if (due && due.balance > 0) {
+      history.push({ month_number: n, payment_status: 'UNPAID', amount_paise: due.balance });
+    } else if (!payments.length) {
+      history.push({ month_number: n, payment_status: due ? 'PAID' : 'NOT_BILLED' });
+    }
+  }
+  const company = await pgQueryOne<{ email?: string } & Record<string, unknown>>(
+    'SELECT * FROM company_settings LIMIT 1',
+  );
+  return {
+    company: {
+      ...company,
+      client_confirmations_json: toJsonString(company?.client_confirmations_json, '{}'),
+      company_name: billingContact.name,
+      email: company?.email === 'accounts@chitflow.in' ? '' : company?.email,
+    },
+    history,
+  };
+}
+
+paymentRouter.get('/bills/:category/:id', requireAuth, requirePermission('receipts.view'), async (req, res) => {
+  const { category, id } = req.params;
+  if (!['FIXED', 'BID'].includes(String(category)) || !Number.isSafeInteger(Number(id))) {
+    res.status(400).json({ error: 'Invalid installment' });
+    return;
+  }
+  const fixed = category === 'FIXED';
+  const due = await pgQueryOne<{
+    month_number: number;
+    due_date: string;
+    amount_paise: number;
+    membership_id: number;
+    duration_months: number;
+  } & Record<string, unknown>>(
+    `SELECT d.month_number, d.due_date, (d.installment_paise - d.amount_paid_paise) AS amount_paise,
+            m.id AS membership_id, m.membership_code, g.group_name, g.group_code, s.duration_months,
+            c.full_name AS customer_name, c.customer_code, c.mobile AS customer_mobile
+     FROM ${
+       fixed
+         ? 'fixed_dues d JOIN fixed_customers m ON m.id = d.fixed_customer_id JOIN fixed_groups g ON g.id = m.group_id JOIN fixed_series s ON s.series_code = m.series_code'
+         : 'member_dues d JOIN bid_members m ON m.id = d.bid_member_id JOIN bid_group g ON g.id = m.bid_group_id JOIN bid_scheme s ON s.id = g.scheme_id'
+     }
+     JOIN customers c ON c.id = d.customer_id WHERE d.id = $1`,
+    [Number(id)],
+  );
+  if (!due || Number(due.amount_paise) <= 0) {
+    res.status(404).json({ error: 'No unpaid balance for this installment.' });
+    return;
+  }
+  const month = Number(due.month_number);
+  res.json({
+    ...(await statement(String(category), Number(due.membership_id), month)),
+    receipt: {
+      ...due,
+      chit_category: category,
+      receipt_number: 'BILL-' + category + '-' + due.membership_id + '-' + month,
+      issued_date: String(due.due_date).slice(0, 7) + '-01',
+      payment_status: 'UNPAID',
+      remaining_months: Math.max(0, Number(due.duration_months) - month),
+      payment_method: '-',
+      transaction_ref: null,
+    },
+  });
+});
+
+paymentRouter.get('/receipts/:id', requireAuth, requirePermission('receipts.view'), async (req, res) => {
   const id = Number(req.params.id);
-  const receipt = db
-    .prepare(
-      `SELECT r.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile, c.address as customer_address,
-              p.payment_code, p.payment_status
-       FROM receipts r
-       JOIN customers c ON c.id = r.customer_id
-       JOIN payments p ON p.id = r.payment_id
-       WHERE r.id = ?`,
-    )
-    .get(id);
+  const receipt = await pgQueryOne<
+    {
+      chit_category: string;
+      membership_id: number;
+      month_number: number;
+      snapshot_json: unknown;
+    } & Record<string, unknown>
+  >(
+    `SELECT r.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile, c.address as customer_address,
+            p.payment_code, p.payment_status, COALESCE(p.fixed_customer_id, p.bid_member_id) AS membership_id,
+            GREATEST(0, COALESCE(fs.duration_months, bs.duration_months) - r.month_number) AS remaining_months,
+            COALESCE(fc.membership_code, bm.membership_code) as membership_code,
+            COALESCE(fg.group_code, bg.group_code) as group_code
+     FROM receipts r
+     JOIN customers c ON c.id = r.customer_id
+     JOIN payments p ON p.id = r.payment_id
+     LEFT JOIN fixed_customers fc ON fc.id = p.fixed_customer_id
+     LEFT JOIN fixed_groups fg ON fg.id = fc.group_id
+     LEFT JOIN bid_members bm ON bm.id = p.bid_member_id
+     LEFT JOIN bid_group bg ON bg.id = bm.bid_group_id
+     LEFT JOIN fixed_series fs ON fs.series_code = fc.series_code
+     LEFT JOIN bid_scheme bs ON bs.id = bg.scheme_id
+     WHERE r.id = $1`,
+    [id],
+  );
 
   if (!receipt) {
     res.status(404).json({ error: 'Receipt not found' });
     return;
   }
 
-  const company = db.prepare('SELECT * FROM company_settings LIMIT 1').get();
-  res.json({ receipt, company });
+  const normalizedReceipt = {
+    ...receipt,
+    snapshot_json: toJsonString(receipt.snapshot_json, '{}'),
+  };
+
+  res.json({
+    receipt: normalizedReceipt,
+    ...(await statement(String(receipt.chit_category), Number(receipt.membership_id), Number(receipt.month_number))),
+  });
 });
+
+paymentRouter.delete(
+  '/:id',
+  requireAuth,
+  requirePermission('payments.reverse'),
+  async (req: AuthenticatedRequest, res) => {
+    const paymentId = Number(req.params.id);
+    if (!Number.isSafeInteger(paymentId) || paymentId <= 0) {
+      res.status(400).json({ error: 'Invalid payment ID.' });
+      return;
+    }
+
+    const outcome = await runPgTransaction(async (client) => {
+      const payment = await pgQueryOne<{
+        id: number;
+        payment_code: string;
+        payment_status: string;
+        amount_paise: number;
+      }>('SELECT id, payment_code, payment_status, amount_paise FROM payments WHERE id = $1 FOR UPDATE', [paymentId], client);
+
+      if (!payment) {
+        return { errorStatus: 404, error: 'Payment not found.' };
+      }
+
+      const receipt = await pgQueryOne<{ id: number; receipt_number: string }>(
+        'SELECT id, receipt_number FROM receipts WHERE payment_id = $1',
+        [paymentId],
+        client,
+      );
+
+      if (payment.payment_status === 'COMPLETED' || receipt) {
+        return {
+          errorStatus: 409,
+          error: `Cannot delete payment ${payment.payment_code}${receipt ? ` because official receipt ${receipt.receipt_number} exists` : ''}. Reverse the payment instead to preserve financial audit history.`,
+        };
+      }
+
+      await client.query('DELETE FROM payments WHERE id = $1', [paymentId]);
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'PAYMENT_RECORD_DELETED',
+          entityType: 'payments',
+          entityId: paymentId,
+          details: {
+            paymentCode: payment.payment_code,
+            previousStatus: payment.payment_status,
+            amountPaise: payment.amount_paise,
+          },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { deleted: true, payment };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
+    res.json({ ok: true, deletedPayment: outcome.payment });
+  },
+);

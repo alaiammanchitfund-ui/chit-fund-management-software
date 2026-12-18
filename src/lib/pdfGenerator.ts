@@ -1,8 +1,20 @@
+import { isTamil } from './language';
+import { localCustomerPdf, localReceipt, localTablePdf } from './localPdf';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { formatINR } from '@shared/money';
 
+export interface HistoryRow {
+  month_number: number;
+  receipt_number?: string;
+  payment_date?: string;
+  payment_method?: string;
+  amount_paise?: number;
+  payment_status?: string;
+}
 export interface ReceiptPdfPayload {
+  history: HistoryRow[];
+  status: string;
   receiptNumber: string;
   companyName: string;
   companyAddress: string;
@@ -11,12 +23,14 @@ export interface ReceiptPdfPayload {
   customerName: string;
   customerCode: string;
   customerMobile: string;
+  memberNumber?: string | null;
   groupName: string;
+  groupCode?: string | null;
   chitCategory: 'FIXED' | 'BID';
   monthNumber: number;
   issuedDate: string;
   amountPaise: number;
-  remainingOutstandingPaise: number;
+  remainingMonths: number;
   paymentMethod: string;
   transactionRef: string | null;
   footerNote: string;
@@ -31,9 +45,19 @@ function formatPdfInr(paise: number): string {
 }
 
 export function downloadReceiptPdf(data: ReceiptPdfPayload): void {
+  if (isTamil() || /[\u0B80-\u0BFF]/.test(JSON.stringify(data))) return void localReceipt(data);
+  createReceiptDocument(data).save(`${data.receiptNumber}.pdf`);
+}
+
+export function createReceiptDocument(data: ReceiptPdfPayload) {
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
 
+  const bill = data.status === 'UNPAID';
+  const reversed = data.status === 'REVERSED';
+  const unpaid = data.history.filter(r => r.payment_status === 'UNPAID');
+  const totalDue = unpaid.reduce((total, r) => total + (r.amount_paise ?? 0), 0);
+  const partial = unpaid.some(r => r.month_number === data.monthNumber);
   // Header Banner
   doc.setFillColor(20, 36, 58); // #14243A
   doc.rect(0, 0, pageWidth, 88, 'F');
@@ -46,11 +70,11 @@ export function downloadReceiptPdf(data: ReceiptPdfPayload): void {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.text(data.companyAddress, 40, 54);
-  doc.text(`${data.companyPhone}  |  ${data.companyEmail}`, 40, 68);
+  doc.text([data.companyPhone, data.companyEmail].filter(Boolean).join('  |  '), 40, 68);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(13);
-  doc.text('PAYMENT RECEIPT', pageWidth - 40, 38, { align: 'right' });
+  doc.text(bill ? 'MONTHLY BILL' : reversed ? 'REVERSED RECEIPT' : 'PAYMENT RECEIPT', pageWidth - 40, 38, { align: 'right' });
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(10);
   doc.text(data.receiptNumber, pageWidth - 40, 56, { align: 'right' });
@@ -65,7 +89,7 @@ export function downloadReceiptPdf(data: ReceiptPdfPayload): void {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(9);
   doc.setTextColor(117, 129, 149);
-  doc.text('RECEIVED FROM', 56, 132);
+  doc.text(bill ? 'BILLED TO' : 'RECEIVED FROM', 56, 132);
   doc.text('CHIT MEMBERSHIP DETAILS', 310, 132);
 
   doc.setTextColor(24, 34, 48);
@@ -78,11 +102,27 @@ export function downloadReceiptPdf(data: ReceiptPdfPayload): void {
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10.5);
-  doc.text(data.groupName, 310, 150);
+  doc.text(
+    `${data.groupName}${data.groupCode ? ` (${data.groupCode})` : ''}`,
+    310,
+    150,
+  );
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.5);
-  doc.text(`Chit Type: ${data.chitCategory === 'FIXED' ? 'Fixed Chit' : 'Bid Chit'}`, 310, 166);
-  doc.text(`Installment Month: Month ${data.monthNumber}`, 310, 181);
+  doc.text(
+    `Chit Type: ${data.chitCategory === 'FIXED' ? 'Fixed Chit' : 'Bid Chit'}${
+      data.memberNumber ? `  |  Member: ${data.memberNumber}` : ''
+    }`,
+    310,
+    166,
+  );
+  doc.text(
+    `Installment: Month ${data.monthNumber}  |  Status: ${
+      bill ? 'Unpaid' : reversed ? 'Reversed' : partial ? 'Partially Paid' : 'Paid'
+    }`,
+    310,
+    181,
+  );
 
   // Payment Breakdown Table
   autoTable(doc, {
@@ -90,8 +130,11 @@ export function downloadReceiptPdf(data: ReceiptPdfPayload): void {
     margin: { left: 40, right: 40 },
     headStyles: { fillColor: [36, 74, 115], textColor: 255, fontSize: 9.5 },
     bodyStyles: { fontSize: 9.5, textColor: [24, 34, 48] },
-    head: [['Particulars', 'Payment Method', 'Transaction Ref', 'Amount']],
-    body: [
+    head: bill ? [['Particulars', 'Status', 'Amount Due']] : [['Particulars', 'Payment Method', 'Transaction Ref', 'Amount']],
+    body: bill ? [
+      ['Month ' + data.monthNumber + ' - ' + data.groupName, 'Unpaid', formatPdfInr(data.amountPaise)],
+      ['Previous months', totalDue > data.amountPaise ? 'Unpaid' : '-', formatPdfInr(totalDue - data.amountPaise)],
+    ] : [
       [
         `Chit Installment Payment - Month ${data.monthNumber} (${data.groupName})`,
         data.paymentMethod.replace('_', ' '),
@@ -109,19 +152,28 @@ export function downloadReceiptPdf(data: ReceiptPdfPayload): void {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9.5);
   doc.setTextColor(117, 129, 149);
-  doc.text('Amount Paid:', pageWidth - 266, finalY + 24);
-  doc.text('Remaining Outstanding:', pageWidth - 266, finalY + 46);
+  doc.text(bill ? 'Total to pay:' : reversed ? 'Reversed:' : 'Amount Paid:', pageWidth - 266, finalY + 24);
+  doc.text('Remaining months:', pageWidth - 266, finalY + 46);
 
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(22, 134, 92);
-  doc.text(formatPdfInr(data.amountPaise), pageWidth - 52, finalY + 24, { align: 'right' });
+  doc.text(formatPdfInr(bill ? totalDue : data.amountPaise), pageWidth - 52, finalY + 24, { align: 'right' });
   doc.setTextColor(24, 34, 48);
-  doc.text(formatPdfInr(data.remainingOutstandingPaise), pageWidth - 52, finalY + 46, {
+  doc.text(String(data.remainingMonths), pageWidth - 52, finalY + 46, {
     align: 'right',
   });
 
-  // Footer & Authorized Signature
-  const sigY = finalY + 125;
+  doc.setFont('helvetica', 'bold');
+  doc.text('Payment history | Months 1 - ' + data.monthNumber, 40, finalY + 92);
+  autoTable(doc, {
+    startY: finalY + 102, margin: { left: 40, right: 40, bottom: 85 },
+    headStyles: { fillColor: [36, 74, 115] }, styles: { fontSize: 9 },
+    head: [['Month', 'Status', 'Receipt #', 'Date', 'Method', 'Amount']],
+    body: data.history.map(row => [String(row.month_number), row.payment_status === 'UNPAID' ? 'Unpaid' : row.payment_status === 'REVERSED' ? 'Reversed' : row.payment_status === 'NOT_BILLED' ? 'Not billed' : 'Paid', row.receipt_number || '-',
+      row.payment_date || '-', row.payment_method?.replaceAll('_', ' ') || '-',
+      row.payment_status === 'REVERSED' ? 'Reversed' : row.amount_paise == null ? '-' : formatPdfInr(row.amount_paise)]),
+  });
+  const sigY = (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable.finalY + 38;
   doc.setDrawColor(203, 213, 225);
   doc.line(pageWidth - 200, sigY, pageWidth - 40, sigY);
   doc.setFont('helvetica', 'normal');
@@ -134,7 +186,7 @@ export function downloadReceiptPdf(data: ReceiptPdfPayload): void {
     maxWidth: 320,
   });
 
-  doc.save(`${data.receiptNumber}.pdf`);
+  return doc;
 }
 
 export function downloadReportPdf(params: {
@@ -147,6 +199,11 @@ export function downloadReportPdf(params: {
   summaryItems: Array<{ label: string; value: string }>;
   filename: string;
 }): void {
+  if (isTamil() || /[\u0B80-\u0BFF]/.test(JSON.stringify(params))) {
+    return void localTablePdf(params.filename, params.title, [params.companyName, params.companyAddress,
+      params.filterSummary, params.summaryItems.map(item => item.label + ' ' + item.value).join(' · ')],
+      params.columns, params.rows, true);
+  }
   const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
 
@@ -211,4 +268,405 @@ export function downloadCsv(headers: string[], rows: string[][], filename: strin
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+}
+
+export interface CustomerExportPayload {
+  generatedAt: string;
+  company?: {
+    company_name?: string;
+    address?: string;
+    phone?: string;
+    email?: string;
+  };
+  customer: {
+    id: number;
+    customer_code: string;
+    full_name: string;
+    father_husband_name?: string | null;
+    gender?: string | null;
+    mobile: string;
+    alternate_mobile?: string | null;
+    email?: string | null;
+    address: string;
+    city?: string | null;
+    district?: string | null;
+    state?: string | null;
+    pin_code?: string | null;
+    date_of_birth?: string | null;
+    registration_date: string;
+    status: string;
+    notes?: string | null;
+  };
+  kyc: {
+    overallStatus: string;
+    aadhaar: {
+      status: string;
+      maskedNumber?: string | null;
+      updatedAt?: string | null;
+      verifiedByName?: string | null;
+      rejectionReason?: string | null;
+    };
+    pan: {
+      status: string;
+      maskedNumber?: string | null;
+      updatedAt?: string | null;
+      verifiedByName?: string | null;
+      rejectionReason?: string | null;
+    };
+  };
+  fixedMemberships: Array<{
+    membership_code: string;
+    group_name: string;
+    group_code?: string;
+    series_code: string;
+    chit_value_paise: number;
+    min_installment_paise?: number;
+    max_installment_paise?: number;
+    duration_months?: number;
+    joined_date?: string;
+    registration_date?: string;
+    withdrawal_month: number;
+    group_status?: string;
+    membership_status: string;
+    current_payment_status?: string;
+    total_paid_paise: number;
+    total_payable_paise: number;
+    outstanding_paise?: number;
+  }>;
+  bidMemberships: Array<{
+    membership_code: string;
+    group_name: string;
+    group_code?: string;
+    scheme_name: string;
+    chit_value_paise: number;
+    base_installment_paise?: number;
+    duration_months?: number;
+    joined_date?: string;
+    slot_number: number;
+    has_won: number;
+    won_month: number | null;
+    group_status?: string;
+    status: string;
+    current_payment_status?: string;
+    total_paid_paise: number;
+    outstanding_paise: number;
+  }>;
+  payments: Array<{
+    payment_code: string;
+    chit_category: string;
+    group_name?: string | null;
+    month_number: number;
+    amount_due_paise?: number;
+    amount_paise: number;
+    payment_method: string;
+    payment_status: string;
+    payment_date: string;
+    receipt_number?: string | null;
+    transaction_ref?: string | null;
+  }>;
+  financialSummary: {
+    totalPaidPaise: number;
+    totalPendingPaise: number;
+    paidInstallmentsCount: number;
+    pendingInstallmentsCount: number;
+    overdueInstallmentsCount: number;
+  };
+}
+
+function pdfVal(v: string | null | undefined): string {
+  return v && v.trim() ? v.trim() : 'Not Provided';
+}
+
+function humanStatus(s: string | null | undefined): string {
+  if (!s) return 'Not Submitted';
+  if (s === 'OVERDUE') return 'Unpaid';
+  return s.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function downloadCustomerDetailsPdf(data: CustomerExportPayload): void {
+  if (isTamil() || /[\u0B80-\u0BFF]/.test(JSON.stringify(data))) {
+    return localCustomerPdf(data);
+  }
+  createCustomerDetailsDocument(data).save(`${data.customer.customer_code}_customer_details.pdf`);
+}
+
+export function createCustomerDetailsDocument(data: CustomerExportPayload) {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  const marginX = 36;
+  const c = data.customer;
+  const companyName = data.company?.company_name || 'ChitPro Financial Services';
+  const generatedStr = data.generatedAt.replace('T', ' ').slice(0, 19);
+
+  // Header Banner (ChitPro branding)
+  doc.setFillColor(20, 36, 58); // #14243A
+  doc.rect(0, 0, pageWidth, 84, 'F');
+  doc.setTextColor(255, 255, 255);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.text(companyName, marginX, 32);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.5);
+  if (data.company?.address) {
+    doc.text(data.company.address, marginX, 49, { maxWidth: 320 });
+  }
+  const contactLine = [data.company?.phone, data.company?.email].filter(Boolean).join('  |  ');
+  if (contactLine) {
+    doc.text(contactLine, marginX, 66);
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(12);
+  doc.text('CUSTOMER COMPLETE REPORT', pageWidth - marginX, 32, { align: 'right' });
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  doc.text(`Customer ID: ${c.customer_code}`, pageWidth - marginX, 49, { align: 'right' });
+  doc.setFontSize(8.5);
+  doc.text(`Generated: ${generatedStr}`, pageWidth - marginX, 66, { align: 'right' });
+
+  const getNextY = (pad = 18) =>
+    ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 96) + pad;
+
+  const drawSectionTitle = (title: string, yPos: number): number => {
+    let y = yPos;
+    if (y > pageHeight - 90) {
+      doc.addPage();
+      y = 44;
+    }
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10.5);
+    doc.setTextColor(20, 36, 58);
+    doc.text(title, marginX, y);
+    doc.setDrawColor(203, 213, 225);
+    doc.line(marginX, y + 4, pageWidth - marginX, y + 4);
+    return y + 12;
+  };
+
+  // SECTION 1 — Customer Information
+  let cursorY = drawSectionTitle('1. Customer Information', 108);
+  autoTable(doc, {
+    startY: cursorY,
+    margin: { left: marginX, right: marginX, bottom: 48 },
+    theme: 'grid',
+    styles: { fontSize: 8.5, cellPadding: 4.5, textColor: [24, 34, 48] },
+    columnStyles: {
+      0: { fontStyle: 'bold', cellWidth: 112, fillColor: [248, 250, 252], textColor: [71, 85, 105] },
+      1: { cellWidth: 148 },
+      2: { fontStyle: 'bold', cellWidth: 112, fillColor: [248, 250, 252], textColor: [71, 85, 105] },
+      3: { cellWidth: 'auto' },
+    },
+    body: [
+      ['Customer ID', c.customer_code, 'Customer Status', humanStatus(c.status)],
+      ['Full Name', c.full_name, "Father's / Husband's", pdfVal(c.father_husband_name)],
+      ['Date of Birth', pdfVal(c.date_of_birth), 'Gender', pdfVal(c.gender)],
+      ['Mobile Number', c.mobile, 'Alternate Mobile', pdfVal(c.alternate_mobile)],
+      ['Email Address', pdfVal(c.email), 'Registration Date', c.registration_date],
+      ['City', pdfVal(c.city), 'District', pdfVal(c.district)],
+      ['State', pdfVal(c.state), 'PIN Code', pdfVal(c.pin_code)],
+      [
+        'Residential Address',
+        { content: pdfVal(c.address), colSpan: 3 },
+      ],
+    ],
+  });
+
+  // SECTION 2 — KYC Information (Masked Only)
+  cursorY = drawSectionTitle('2. KYC Verification Information (Masked)', getNextY(18));
+  autoTable(doc, {
+    startY: cursorY,
+    margin: { left: marginX, right: marginX, bottom: 48 },
+    headStyles: { fillColor: [36, 74, 115], textColor: 255, fontSize: 8.5 },
+    bodyStyles: { fontSize: 8.5, textColor: [24, 34, 48] },
+    head: [['Document Category', 'KYC Status', 'Masked Ref', 'Last Updated', 'Verified By', 'Rejection Reason']],
+    body: [
+      [
+        'Aadhaar Card',
+        humanStatus(data.kyc.aadhaar.status),
+        pdfVal(data.kyc.aadhaar.maskedNumber),
+        data.kyc.aadhaar.updatedAt ? data.kyc.aadhaar.updatedAt.slice(0, 16) : 'Not Available',
+        pdfVal(data.kyc.aadhaar.verifiedByName),
+        data.kyc.aadhaar.status === 'REJECTED' ? pdfVal(data.kyc.aadhaar.rejectionReason) : '-',
+      ],
+      [
+        'PAN Card',
+        humanStatus(data.kyc.pan.status),
+        pdfVal(data.kyc.pan.maskedNumber),
+        data.kyc.pan.updatedAt ? data.kyc.pan.updatedAt.slice(0, 16) : 'Not Available',
+        pdfVal(data.kyc.pan.verifiedByName),
+        data.kyc.pan.status === 'REJECTED' ? pdfVal(data.kyc.pan.rejectionReason) : '-',
+      ],
+    ],
+  });
+
+  // SECTION 3 — Associated Chit Groups
+  cursorY = drawSectionTitle('3. Associated Chit Groups', getNextY(18));
+  if (data.fixedMemberships.length === 0 && data.bidMemberships.length === 0) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(117, 129, 149);
+    doc.text('This customer is not currently associated with any chit group.', marginX, cursorY + 10);
+    (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable = { finalY: cursorY + 20 };
+  } else {
+    if (data.fixedMemberships.length > 0) {
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(36, 74, 115);
+      doc.text('A. Fixed Chit Groups', marginX, cursorY + 6);
+      autoTable(doc, {
+        startY: cursorY + 12,
+        margin: { left: marginX, right: marginX, bottom: 48 },
+        headStyles: { fillColor: [36, 74, 115], textColor: 255, fontSize: 8 },
+        bodyStyles: { fontSize: 8, textColor: [24, 34, 48] },
+        head: [[
+          'Group Name & ID',
+          'Member #',
+          'Chit Value',
+          'Installment',
+          'Duration',
+          'Joined',
+          'Group Status',
+          'Payment Status',
+        ]],
+        body: data.fixedMemberships.map((fm) => {
+          const instText =
+            fm.min_installment_paise && fm.max_installment_paise
+              ? fm.min_installment_paise === fm.max_installment_paise
+                ? formatPdfInr(fm.min_installment_paise)
+                : `${formatPdfInr(fm.min_installment_paise)} - ${formatPdfInr(fm.max_installment_paise)}`
+              : '-';
+          return [
+            `${fm.group_name}\n(${fm.group_code || `Series ${fm.series_code}`})`,
+            `${fm.membership_code}\n(W/M: M${fm.withdrawal_month})`,
+            formatPdfInr(fm.chit_value_paise),
+            instText,
+            `${fm.duration_months || 20} Months`,
+            fm.joined_date || fm.registration_date || '-',
+            humanStatus(fm.group_status || fm.membership_status),
+            humanStatus(fm.current_payment_status || 'PENDING'),
+          ];
+        }),
+      });
+      cursorY = getNextY(14);
+    }
+
+    if (data.bidMemberships.length > 0) {
+      if (cursorY > pageHeight - 90) {
+        doc.addPage();
+        cursorY = 44;
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(9);
+      doc.setTextColor(36, 74, 115);
+      doc.text('B. Bid Chit Groups', marginX, cursorY + 6);
+      autoTable(doc, {
+        startY: cursorY + 12,
+        margin: { left: marginX, right: marginX, bottom: 48 },
+        headStyles: { fillColor: [36, 74, 115], textColor: 255, fontSize: 8 },
+        bodyStyles: { fontSize: 8, textColor: [24, 34, 48] },
+        head: [[
+          'Group Name & ID',
+          'Member #',
+          'Chit Value',
+          'Base Inst.',
+          'Duration',
+          'Joined',
+          'Group Status',
+          'Payment Status',
+        ]],
+        body: data.bidMemberships.map((bm) => [
+          `${bm.group_name}\n(${bm.group_code || bm.scheme_name})`,
+          `${bm.membership_code}\n(Slot #${bm.slot_number})`,
+          formatPdfInr(bm.chit_value_paise),
+          bm.base_installment_paise ? formatPdfInr(bm.base_installment_paise) : '-',
+          `${bm.duration_months || '-'} Months`,
+          bm.joined_date || '-',
+          humanStatus(bm.group_status || bm.status),
+          humanStatus(bm.current_payment_status || 'PENDING'),
+        ]),
+      });
+    }
+  }
+
+  // SECTION 4 — Complete Payment History
+  cursorY = drawSectionTitle('4. Complete Payment History', getNextY(18));
+  if (data.payments.length === 0) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(117, 129, 149);
+    doc.text('No payment records found for this customer.', marginX, cursorY + 10);
+    (doc as unknown as { lastAutoTable: { finalY: number } }).lastAutoTable = { finalY: cursorY + 20 };
+  } else {
+    autoTable(doc, {
+      startY: cursorY,
+      margin: { left: marginX, right: marginX, bottom: 48 },
+      headStyles: { fillColor: [36, 74, 115], textColor: 255, fontSize: 8 },
+      bodyStyles: { fontSize: 7.8, textColor: [24, 34, 48] },
+      head: [[
+        'Date',
+        'Chit Group',
+        'Inst #',
+        'Amount Due',
+        'Amount Paid',
+        'Method',
+        'Receipt #',
+        'Txn Ref',
+        'Status',
+      ]],
+      body: data.payments.map((p) => [
+        p.payment_date,
+        `${p.group_name || p.chit_category}\n(${p.chit_category})`,
+        `M${p.month_number}`,
+        formatPdfInr(p.amount_due_paise ?? p.amount_paise),
+        formatPdfInr(p.amount_paise),
+        p.payment_method.replace(/_/g, ' '),
+        p.receipt_number || '-',
+        p.transaction_ref || '-',
+        humanStatus(p.payment_status === 'COMPLETED' ? 'PAID' : p.payment_status),
+      ]),
+    });
+  }
+
+  // SECTION 5 — Financial Summary
+  cursorY = drawSectionTitle('5. Financial Summary', getNextY(18));
+  autoTable(doc, {
+    startY: cursorY,
+    margin: { left: marginX, right: marginX, bottom: 48 },
+    theme: 'grid',
+    headStyles: { fillColor: [20, 36, 58], textColor: 255, fontSize: 8.5 },
+    bodyStyles: { fontSize: 9, fontStyle: 'bold', textColor: [24, 34, 48] },
+    head: [[
+      'Total Amount Paid',
+      'Total Pending Amount',
+      'Paid Installments',
+      'Pending Installments',
+    ]],
+    body: [[
+      formatPdfInr(data.financialSummary.totalPaidPaise),
+      formatPdfInr(data.financialSummary.totalPendingPaise),
+      String(data.financialSummary.paidInstallmentsCount),
+      String(data.financialSummary.pendingInstallmentsCount),
+    ]],
+  });
+
+  // Page numbers & footer on every page
+  const totalPages = doc.getNumberOfPages();
+  for (let i = 1; i <= totalPages; i++) {
+    doc.setPage(i);
+    doc.setDrawColor(226, 232, 240);
+    doc.line(marginX, pageHeight - 34, pageWidth - marginX, pageHeight - 34);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(117, 129, 149);
+    doc.text(
+      `${companyName} — Confidential Customer Profile (${c.customer_code})`,
+      marginX,
+      pageHeight - 20,
+    );
+    doc.text(`Page ${i} of ${totalPages}`, pageWidth - marginX, pageHeight - 20, {
+      align: 'right',
+    });
+  }
+
+  return doc;
 }

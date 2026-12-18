@@ -1,6 +1,14 @@
+import { FIXED_CAPACITY, fixedGroupSlots, unusedGroupName } from '../../shared/fixedGroups';
+import { businessNow } from '../../shared/businessDate';
 import { Router } from 'express';
+import type { PoolClient } from 'pg';
 import { z } from 'zod';
-import { db, runInTransaction } from '../db/database';
+import {
+  nextPgSequenceId,
+  pgQuery,
+  pgQueryOne,
+  runPgTransaction,
+} from '../db/postgres';
 import {
   addMonthsIsoDate,
   generateFixedRegistrationPreview,
@@ -14,22 +22,29 @@ import {
   requirePermission,
   type AuthenticatedRequest,
 } from '../security/auth';
+import {
+  EnrollmentValidationError,
+  getCachedIdempotentResponse,
+  inlineCustomerSchema,
+  resolveOrCreateCustomerInTx,
+  storeIdempotentResponse,
+} from '../services/customerEnrollmentService';
 
 export const fixedChitRouter = Router();
 
-function loadScheduleFromDb(): FixedScheduleRow[] {
-  const rows = db
-    .prepare(
-      `SELECT id, series_code, month_number, before_amount_paise, after_amount_paise
-       FROM fixed_schedule ORDER BY series_code ASC, month_number ASC`,
-    )
-    .all() as Array<{
+async function loadScheduleFromDb(client?: PoolClient): Promise<FixedScheduleRow[]> {
+  const rows = await pgQuery<{
     id: number;
     series_code: FixedSeriesCode;
     month_number: number;
     before_amount_paise: number;
     after_amount_paise: number;
-  }>;
+  }>(
+    `SELECT id, series_code, month_number, before_amount_paise, after_amount_paise
+     FROM fixed_schedule ORDER BY series_code ASC, month_number ASC`,
+    [],
+    client,
+  );
 
   return rows.map((r) => ({
     id: r.id,
@@ -40,24 +55,24 @@ function loadScheduleFromDb(): FixedScheduleRow[] {
   }));
 }
 
-fixedChitRouter.get('/series', requireAuth, requirePermission('fixed_chit.view'), (_req, res) => {
-  const series = db.prepare('SELECT * FROM fixed_series ORDER BY multiplier_from_a ASC').all();
-  const schedule = loadScheduleFromDb();
+fixedChitRouter.get('/series', requireAuth, requirePermission('fixed_chit.view'), async (_req, res) => {
+  const series = await pgQuery('SELECT * FROM fixed_series ORDER BY multiplier_from_a ASC');
+  const schedule = await loadScheduleFromDb();
   const consistency = validateSeriesMultiplierConsistency(schedule);
   res.json({ series, schedule, consistency });
 });
 
-fixedChitRouter.get('/groups', requireAuth, requirePermission('fixed_chit.view'), (_req, res) => {
-  const groups = db
-    .prepare(
-      `SELECT fg.*, fs.name as series_name, fs.chit_value_paise, fs.payout_paise, fs.company_cut_paise,
-              (SELECT COUNT(*) FROM fixed_customers fc WHERE fc.group_id = fg.id AND fc.membership_status != 'CANCELLED') as member_count,
-              (SELECT GROUP_CONCAT(fc.withdrawal_month) FROM fixed_customers fc WHERE fc.group_id = fg.id AND fc.membership_status != 'CANCELLED') as taken_months_csv
-       FROM fixed_groups fg
-       JOIN fixed_series fs ON fs.series_code = fg.series_code
-       ORDER BY fg.id DESC`,
-    )
-    .all();
+fixedChitRouter.get('/groups', requireAuth, requirePermission('fixed_chit.view'), async (_req, res) => {
+  const groups = await pgQuery(
+    `SELECT fg.*, fs.name as series_name, fs.chit_value_paise, fs.payout_paise, fs.company_cut_paise,
+            (SELECT COUNT(*) FROM fixed_customers fc WHERE fc.group_id = fg.id AND fc.membership_status != 'CANCELLED') as member_count,
+            (SELECT COUNT(*) FROM fixed_customers fc WHERE fc.group_id = fg.id AND fc.membership_status = 'ACTIVE') as active_members,
+            (SELECT COUNT(*) FROM fixed_customers fc WHERE fc.group_id = fg.id AND fc.membership_status = 'COMPLETED') as completed_members,
+            (SELECT STRING_AGG(fc.withdrawal_month::text, ',' ORDER BY fc.id) FROM fixed_customers fc WHERE fc.group_id = fg.id AND fc.membership_status != 'CANCELLED') as taken_months_csv
+     FROM fixed_groups fg
+     JOIN fixed_series fs ON fs.series_code = fg.series_code
+     ORDER BY fg.id DESC`,
+  );
 
   res.json({ groups });
 });
@@ -66,10 +81,10 @@ fixedChitRouter.post(
   '/groups',
   requireAuth,
   requirePermission('fixed_chit.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
-      groupName: z.string().min(2).max(150),
       seriesCode: z.enum(['A', 'B', 'C', 'D']),
+      groupNumber: z.number().int().positive().optional(),
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       enforceUniqueWithdrawalMonth: z.boolean().default(true),
     });
@@ -80,41 +95,87 @@ fixedChitRouter.post(
     }
 
     const d = parsed.data;
-    const countRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM fixed_groups').get() as {
-      maxId: number;
-    };
-    const groupCode = `FX-${d.seriesCode}-${String(countRow.maxId + 1).padStart(3, '0')}`;
+    const group = await runPgTransaction(async (client) => {
+      // Lock the series row to serialize group-slot allocation cleanly within the series.
+      await pgQueryOne(
+        'SELECT id FROM fixed_series WHERE series_code = $1 FOR UPDATE',
+        [d.seriesCode],
+        client,
+      );
 
-    const result = db
-      .prepare(
-        `INSERT INTO fixed_groups (group_code, group_name, series_code, start_date, enforce_unique_withdrawal_month)
-         VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(groupCode, d.groupName.trim(), d.seriesCode, d.startDate, d.enforceUniqueWithdrawalMonth ? 1 : 0);
+      const rows = await pgQuery<{ group_name: string }>(
+        'SELECT group_name FROM fixed_groups WHERE series_code = $1',
+        [d.seriesCode],
+        client,
+      );
+      const names = rows.map((row) => row.group_name);
+      const name =
+        d.groupNumber === undefined ? unusedGroupName(d.seriesCode, names) : d.seriesCode + d.groupNumber;
+      if (names.includes(name) || !fixedGroupSlots(d.seriesCode, names).includes(name)) return null;
 
-    const createdId = Number(result.lastInsertRowid);
-    const created = db.prepare('SELECT * FROM fixed_groups WHERE id = ?').get(createdId);
+      const createdId = await nextPgSequenceId('fixed_groups', 'id', client);
+      const groupCode = `FX-${d.seriesCode}-${String(createdId).padStart(3, '0')}`;
 
-    recordAuditLog({
-      user: req.user,
-      action: 'FIXED_GROUP_CREATED',
-      entityType: 'fixed_groups',
-      entityId: createdId,
-      details: { groupCode, seriesCode: d.seriesCode, groupName: d.groupName.trim() },
-      ipAddress: req.ip,
+      const created = await pgQueryOne(
+        `INSERT INTO fixed_groups (id, group_code, group_name, series_code, start_date, enforce_unique_withdrawal_month)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING *`,
+        [createdId, groupCode, name, d.seriesCode, d.startDate, d.enforceUniqueWithdrawalMonth],
+        client,
+      );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'FIXED_GROUP_CREATED',
+          entityType: 'fixed_groups',
+          entityId: createdId,
+          details: { groupCode, seriesCode: d.seriesCode, groupName: name },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+      return created;
     });
 
-    res.status(201).json({ group: created });
+    if (!group) {
+      res.status(409).json({
+        error: 'This group number is unavailable. Refresh the group list and choose another number.',
+      });
+      return;
+    }
+    res.status(201).json({ group });
   },
 );
 
-fixedChitRouter.get('/preview', requireAuth, requirePermission('fixed_chit.view'), (req, res) => {
+fixedChitRouter.get('/groups/:id/dues', requireAuth, requirePermission('fixed_chit.view'), async (req, res) => {
+  const dues = await pgQuery(
+    `SELECT d.id, d.fixed_customer_id, d.month_number, d.due_date,
+            d.installment_paise, d.amount_paid_paise, d.installment_paise - d.amount_paid_paise AS balance_paise,
+            p.payment_date AS paid_date, p.amount_paise AS receipt_amount, r.id AS receipt_id, r.receipt_number,
+            EXISTS (SELECT 1 FROM payments v WHERE v.fixed_due_id = d.id
+                    AND v.payment_status = 'PENDING_VERIFICATION') AS awaiting_verification
+     FROM fixed_customers c
+     JOIN fixed_dues d ON d.fixed_customer_id = c.id
+     LEFT JOIN payments p ON p.id = (
+       SELECT MAX(last.id) FROM payments last
+       WHERE last.fixed_due_id = d.id AND last.payment_status = 'COMPLETED'
+     )
+     LEFT JOIN receipts r ON r.payment_id = p.id
+     WHERE c.group_id = $1 AND c.membership_status != 'CANCELLED'
+     ORDER BY d.month_number`,
+    [Number(req.params.id)],
+  );
+  res.json({ dues });
+});
+
+fixedChitRouter.get('/preview', requireAuth, requirePermission('fixed_chit.view'), async (req, res) => {
   const seriesCode = String(req.query.seriesCode || 'A') as FixedSeriesCode;
   const withdrawalMonth = Number(req.query.withdrawalMonth || 7);
   const startDate = String(req.query.startDate || new Date().toISOString().slice(0, 10));
 
   try {
-    const scheduleDb = loadScheduleFromDb();
+    const scheduleDb = await loadScheduleFromDb();
     const preview = generateFixedRegistrationPreview(seriesCode, withdrawalMonth, scheduleDb);
     const datedSchedule = preview.schedule.map((row) => ({
       ...row,
@@ -126,35 +187,56 @@ fixedChitRouter.get('/preview', requireAuth, requirePermission('fixed_chit.view'
   }
 });
 
-fixedChitRouter.get('/memberships', requireAuth, requirePermission('fixed_chit.view'), (req, res) => {
+fixedChitRouter.get('/memberships', requireAuth, requirePermission('fixed_chit.view'), async (req, res) => {
   const groupId = req.query.groupId ? Number(req.query.groupId) : null;
   const seriesCode = req.query.seriesCode ? String(req.query.seriesCode) : null;
 
+  const today = businessNow().date;
+  const params: (string | number)[] = [today];
   let where = 'WHERE 1=1';
-  const params: (string | number)[] = [];
+
   if (groupId) {
-    where += ' AND fc.group_id = ?';
     params.push(groupId);
+    where += ` AND fc.group_id = $${params.length}`;
   }
   if (seriesCode && seriesCode !== 'ALL') {
-    where += ' AND fc.series_code = ?';
     params.push(seriesCode);
+    where += ` AND fc.series_code = $${params.length}`;
   }
 
-  const memberships = db
-    .prepare(
-      `SELECT fc.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
-              fg.group_name, fg.group_code, fs.chit_value_paise,
-              COALESCE((SELECT SUM(fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as total_paid_paise,
-              COALESCE((SELECT SUM(fd.installment_paise - fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as remaining_paise
-       FROM fixed_customers fc
-       JOIN customers c ON c.id = fc.customer_id
-       JOIN fixed_groups fg ON fg.id = fc.group_id
-       JOIN fixed_series fs ON fs.series_code = fc.series_code
-       ${where}
-       ORDER BY fc.id DESC`,
-    )
-    .all(...params);
+  const rows = await pgQuery<
+    Record<string, unknown> & {
+      remaining_paise: number;
+      overdue_installments: number;
+    }
+  >(
+    `SELECT fc.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
+            fg.group_name, fg.group_code, fs.chit_value_paise,
+            COALESCE((SELECT SUM(fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as total_paid_paise,
+            COALESCE((SELECT SUM(fd.installment_paise - fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as remaining_paise,
+            COALESCE((SELECT COUNT(*) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id AND fd.status = 'PAID'), 0) as paid_installments,
+            COALESCE((SELECT COUNT(*) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id AND fd.status != 'PAID' AND fd.installment_paise > fd.amount_paid_paise), 0) as pending_installments,
+            COALESCE((SELECT COUNT(*) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id AND fd.status != 'PAID' AND fd.installment_paise > fd.amount_paid_paise AND (fd.status = 'OVERDUE' OR fd.due_date < $1)), 0) as overdue_installments
+     FROM fixed_customers fc
+     JOIN customers c ON c.id = fc.customer_id
+     JOIN fixed_groups fg ON fg.id = fc.group_id
+     JOIN fixed_series fs ON fs.series_code = fc.series_code
+     ${where}
+     ORDER BY fc.id DESC`,
+    params,
+  );
+
+  const memberships = rows.map((m) => ({
+    ...m,
+    payment_status:
+      m.source_installment_paise && !m.paid_installments && !m.pending_installments
+        ? 'UNCONFIRMED'
+        : Number(m.overdue_installments || 0) > 0
+          ? 'UNPAID'
+          : Number(m.remaining_paise || 0) <= 0
+            ? 'PAID'
+            : 'PENDING',
+  }));
 
   res.json({ memberships });
 });
@@ -163,186 +245,245 @@ fixedChitRouter.post(
   '/memberships',
   requireAuth,
   requirePermission('fixed_chit.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const schema = z.object({
-      customerId: z.number().int().positive(),
+      customerId: z.number().int().positive().optional(),
+      customerDetails: inlineCustomerSchema.optional(),
       groupId: z.number().int().positive(),
+      confirmSharedMonth: z.boolean().default(false),
       withdrawalMonth: z.number().int().min(2).max(20),
       registrationDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      idempotencyKey: z.string().max(120).optional(),
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid registration fields', issues: parsed.error.issues });
-      return;
-    }
-
-    const d = parsed.data;
-    const customer = db.prepare('SELECT id, full_name, status, kyc_status FROM customers WHERE id = ?').get(d.customerId) as
-      | { id: number; full_name: string; status: string; kyc_status: string }
-      | undefined;
-    if (!customer) {
-      res.status(404).json({ error: 'Customer not found' });
-      return;
-    }
-    if (customer.status === 'BLACKLISTED' || customer.status === 'CLOSED') {
-      res.status(400).json({ error: `Cannot register customer with status ${customer.status}.` });
-      return;
-    }
-    const kycPolicy = db
-      .prepare('SELECT kyc_require_before_chit_enrollment FROM company_settings LIMIT 1')
-      .get() as { kyc_require_before_chit_enrollment?: number } | undefined;
-    if (kycPolicy?.kyc_require_before_chit_enrollment && customer.kyc_status !== 'VERIFIED') {
-      res.status(403).json({
-        error: `KYC verification is required before chit enrollment (current KYC status: ${customer.kyc_status}).`,
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid registration fields',
+        issues: parsed.error.issues,
       });
       return;
     }
 
-    const group = db
-      .prepare('SELECT * FROM fixed_groups WHERE id = ?')
-      .get(d.groupId) as
-      | {
+    const d = parsed.data;
+    if (!d.customerId && !d.customerDetails) {
+      res.status(400).json({ error: 'Customer details or customer ID are required.' });
+      return;
+    }
+
+    const idemKey = d.idempotencyKey ? `FX:${d.idempotencyKey}` : null;
+    const cached = await getCachedIdempotentResponse(idemKey, 'FIXED');
+    if (cached) {
+      res.status(cached.status).json(cached.body);
+      return;
+    }
+
+    try {
+      const outcome = await runPgTransaction(async (client) => {
+        // Re-check durable idempotency inside TX after locking group row
+        const group = await pgQueryOne<{
           id: number;
           group_code: string;
           group_name: string;
           series_code: FixedSeriesCode;
           start_date: string;
-          enforce_unique_withdrawal_month: number;
+          enforce_unique_withdrawal_month: boolean | number;
           status: string;
+        }>('SELECT * FROM fixed_groups WHERE id = $1 FOR UPDATE', [d.groupId], client);
+
+        if (!group) {
+          throw new EnrollmentValidationError('Fixed Chit group not found', 404);
         }
-      | undefined;
 
-    if (!group) {
-      res.status(404).json({ error: 'Fixed Chit group not found' });
-      return;
-    }
-    if (group.status !== 'ACTIVE') {
-      res.status(400).json({ error: 'Fixed Chit group is not active.' });
-      return;
-    }
+        const txReplay = await getCachedIdempotentResponse(idemKey, 'FIXED', client);
+        if (txReplay) {
+          return { replay: txReplay };
+        }
 
-    if (group.enforce_unique_withdrawal_month) {
-      const slotTaken = db
-        .prepare(
-          `SELECT fc.id, c.full_name FROM fixed_customers fc
-           JOIN customers c ON c.id = fc.customer_id
-           WHERE fc.group_id = ? AND fc.withdrawal_month = ? AND fc.membership_status != 'CANCELLED'`,
-        )
-        .get(group.id, d.withdrawalMonth) as { id: number; full_name: string } | undefined;
+        if (group.status !== 'ACTIVE') {
+          throw new EnrollmentValidationError('Fixed Chit group is not active.', 400);
+        }
 
-      if (slotTaken) {
-        res.status(409).json({
-          error: `Withdrawal Month ${d.withdrawalMonth} is already allocated to ${slotTaken.full_name} in ${group.group_name}.`,
+        const seats = await pgQueryOne<{ used: number; months: number }>(
+          `SELECT COUNT(*) AS used, COUNT(DISTINCT withdrawal_month) AS months
+           FROM fixed_customers WHERE group_id = $1 AND membership_status != 'CANCELLED'`,
+          [group.id],
+          client,
+        );
+        const usedSeats = seats?.used ?? 0;
+        const distinctMonths = seats?.months ?? 0;
+
+        if (usedSeats >= FIXED_CAPACITY) {
+          throw new EnrollmentValidationError(
+            group.group_name + ' is full. Open the next group in this series.',
+            409,
+          );
+        }
+
+        if (group.enforce_unique_withdrawal_month) {
+          const slotTaken = await pgQueryOne<{ id: number; full_name: string }>(
+            `SELECT fc.id, c.full_name FROM fixed_customers fc
+             JOIN customers c ON c.id = fc.customer_id
+             WHERE fc.group_id = $1 AND fc.withdrawal_month = $2 AND fc.membership_status != 'CANCELLED'`,
+            [group.id, d.withdrawalMonth],
+            client,
+          );
+
+          const confirmedLastSeat =
+            d.confirmSharedMonth && usedSeats === FIXED_CAPACITY - 1 && distinctMonths === usedSeats;
+          if (slotTaken && !confirmedLastSeat) {
+            throw new EnrollmentValidationError(
+              `Withdrawal Month ${d.withdrawalMonth} is already allocated to ${slotTaken.full_name} in ${group.group_name}.`,
+              409,
+            );
+          }
+        }
+
+        const resolvedCustomer = await resolveOrCreateCustomerInTx({
+          client,
+          customerId: d.customerId,
+          customerDetails: d.customerDetails,
+          registrationDate: d.registrationDate,
+          user: req.user,
+          ipAddress: req.ip,
+        });
+
+        const scheduleDb = await loadScheduleFromDb(client);
+        const preview = generateFixedRegistrationPreview(group.series_code, d.withdrawalMonth, scheduleDb);
+
+        const fcId = await nextPgSequenceId('fixed_customers', 'id', client);
+        const membershipCode = `FXM-${group.series_code}-${String(fcId).padStart(4, '0')}`;
+
+        const created = await pgQueryOne(
+          `INSERT INTO fixed_customers (
+            id, membership_code, customer_id, group_id, series_code, withdrawal_month,
+            registration_date, payout_amount_paise, total_payable_paise, payout_status, membership_status
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING', 'ACTIVE')
+          RETURNING *`,
+          [
+            fcId,
+            membershipCode,
+            resolvedCustomer.id,
+            group.id,
+            group.series_code,
+            d.withdrawalMonth,
+            d.registrationDate,
+            preview.payoutPaise,
+            preview.totalPayablePaise,
+          ],
+          client,
+        );
+
+        for (const row of preview.schedule) {
+          const dueDate = addMonthsIsoDate(group.start_date, row.monthNumber - 1);
+          await client.query(
+            `INSERT INTO fixed_dues (
+              fixed_customer_id, customer_id, series_code, month_number, due_date,
+              installment_type, installment_paise, amount_paid_paise, status, is_withdrawal_month
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 'PENDING', $8)`,
+            [
+              fcId,
+              resolvedCustomer.id,
+              group.series_code,
+              row.monthNumber,
+              dueDate,
+              row.installmentType,
+              row.installmentPaise,
+              Boolean(row.isWithdrawalMonth),
+            ],
+          );
+        }
+
+        await recordAuditLog(
+          {
+            user: req.user,
+            action: 'FIXED_MEMBER_REGISTERED',
+            entityType: 'fixed_customers',
+            entityId: fcId,
+            details: {
+              customerId: resolvedCustomer.id,
+              customerCode: resolvedCustomer.customer_code,
+              customerName: resolvedCustomer.full_name,
+              groupId: group.id,
+              seriesCode: group.series_code,
+              withdrawalMonth: d.withdrawalMonth,
+              confirmSharedMonth: d.confirmSharedMonth,
+              totalPayablePaise: preview.totalPayablePaise,
+            },
+            ipAddress: req.ip,
+          },
+          client,
+        );
+
+        const responseBody = {
+          membership: created,
+          customer: resolvedCustomer,
+          group: {
+            id: group.id,
+            group_name: group.group_name,
+            group_code: group.group_code,
+            series_code: group.series_code,
+          },
+        };
+
+        await storeIdempotentResponse(idemKey, 'FIXED', 201, responseBody, client);
+        return { responseBody };
+      });
+
+      if ('replay' in outcome && outcome.replay) {
+        res.status(outcome.replay.status).json(outcome.replay.body);
+        return;
+      }
+
+      res.status(201).json(outcome.responseBody);
+    } catch (err) {
+      if (err instanceof EnrollmentValidationError) {
+        res.status(err.statusCode).json({
+          error: err.message,
+          ...(err.existingCustomers ? { existingCustomers: err.existingCustomers } : {}),
         });
         return;
       }
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Enrollment failed' });
     }
-
-    const scheduleDb = loadScheduleFromDb();
-    const preview = generateFixedRegistrationPreview(group.series_code, d.withdrawalMonth, scheduleDb);
-
-    const createdId = runInTransaction(() => {
-      const maxRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM fixed_customers').get() as {
-        maxId: number;
-      };
-      const membershipCode = `FXM-${group.series_code}-${String(maxRow.maxId + 1).padStart(4, '0')}`;
-
-      const insertFc = db
-        .prepare(
-          `INSERT INTO fixed_customers (
-            membership_code, customer_id, group_id, series_code, withdrawal_month,
-            registration_date, payout_amount_paise, total_payable_paise, payout_status, membership_status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'ACTIVE')`,
-        )
-        .run(
-          membershipCode,
-          customer.id,
-          group.id,
-          group.series_code,
-          d.withdrawalMonth,
-          d.registrationDate,
-          preview.payoutPaise,
-          preview.totalPayablePaise,
-        );
-
-      const fcId = Number(insertFc.lastInsertRowid);
-      const insertDue = db.prepare(`
-        INSERT INTO fixed_dues (
-          fixed_customer_id, customer_id, series_code, month_number, due_date,
-          installment_type, installment_paise, amount_paid_paise, status, is_withdrawal_month
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'PENDING', ?)
-      `);
-
-      for (const row of preview.schedule) {
-        const dueDate = addMonthsIsoDate(group.start_date, row.monthNumber - 1);
-        insertDue.run(
-          fcId,
-          customer.id,
-          group.series_code,
-          row.monthNumber,
-          dueDate,
-          row.installmentType,
-          row.installmentPaise,
-          row.isWithdrawalMonth ? 1 : 0,
-        );
-      }
-
-      return fcId;
-    });
-
-    const created = db.prepare('SELECT * FROM fixed_customers WHERE id = ?').get(createdId);
-
-    recordAuditLog({
-      user: req.user,
-      action: 'FIXED_MEMBER_REGISTERED',
-      entityType: 'fixed_customers',
-      entityId: createdId,
-      details: {
-        customerId: customer.id,
-        customerName: customer.full_name,
-        groupId: group.id,
-        seriesCode: group.series_code,
-        withdrawalMonth: d.withdrawalMonth,
-        totalPayablePaise: preview.totalPayablePaise,
-      },
-      ipAddress: req.ip,
-    });
-
-    res.status(201).json({ membership: created });
   },
 );
 
-fixedChitRouter.get('/memberships/:id', requireAuth, requirePermission('fixed_chit.view'), (req, res) => {
+fixedChitRouter.get('/memberships/:id', requireAuth, requirePermission('fixed_chit.view'), async (req, res) => {
   const id = Number(req.params.id);
-  const membership = db
-    .prepare(
-      `SELECT fc.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
-              fg.group_name, fg.group_code, fs.chit_value_paise, fs.company_cut_paise,
-              COALESCE((SELECT SUM(fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as total_paid_paise,
-              COALESCE((SELECT SUM(fd.installment_paise - fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as remaining_paise
-       FROM fixed_customers fc
-       JOIN customers c ON c.id = fc.customer_id
-       JOIN fixed_groups fg ON fg.id = fc.group_id
-       JOIN fixed_series fs ON fs.series_code = fc.series_code
-       WHERE fc.id = ?`,
-    )
-    .get(id);
+  const membership = await pgQueryOne(
+    `SELECT fc.*, c.full_name as customer_name, c.customer_code, c.mobile as customer_mobile,
+            fg.group_name, fg.group_code, fs.chit_value_paise, fs.company_cut_paise,
+            COALESCE((SELECT SUM(fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as total_paid_paise,
+            COALESCE((SELECT SUM(fd.installment_paise - fd.amount_paid_paise) FROM fixed_dues fd WHERE fd.fixed_customer_id = fc.id), 0) as remaining_paise
+     FROM fixed_customers fc
+     JOIN customers c ON c.id = fc.customer_id
+     JOIN fixed_groups fg ON fg.id = fc.group_id
+     JOIN fixed_series fs ON fs.series_code = fc.series_code
+     WHERE fc.id = $1`,
+    [id],
+  );
 
   if (!membership) {
     res.status(404).json({ error: 'Fixed Chit membership not found' });
     return;
   }
 
-  const dues = db
-    .prepare(
-      `SELECT fd.*, (fd.installment_paise - fd.amount_paid_paise) as balance_paise
-       FROM fixed_dues fd
-       WHERE fd.fixed_customer_id = ?
-       ORDER BY fd.month_number ASC`,
-    )
-    .all(id);
+  const dues = await pgQuery(
+    `SELECT fd.*, (fd.installment_paise - fd.amount_paid_paise) as balance_paise,
+            (SELECT p.id FROM payments p WHERE p.fixed_due_id = fd.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as latest_payment_id,
+            (SELECT p.payment_date FROM payments p WHERE p.fixed_due_id = fd.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as paid_date,
+            (SELECT p.payment_method FROM payments p WHERE p.fixed_due_id = fd.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as payment_method,
+            (SELECT p.transaction_ref FROM payments p WHERE p.fixed_due_id = fd.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as transaction_ref,
+            (SELECT u.full_name FROM payments p LEFT JOIN users u ON u.id = p.recorded_by WHERE p.fixed_due_id = fd.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as recorded_by_name,
+            (SELECT r.id FROM payments p JOIN receipts r ON r.payment_id = p.id WHERE p.fixed_due_id = fd.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as receipt_id,
+            (SELECT r.receipt_number FROM payments p JOIN receipts r ON r.payment_id = p.id WHERE p.fixed_due_id = fd.id AND p.payment_status = 'COMPLETED' ORDER BY p.id DESC LIMIT 1) as receipt_number
+     FROM fixed_dues fd
+     WHERE fd.fixed_customer_id = $1
+     ORDER BY fd.month_number ASC`,
+    [id],
+  );
 
-  const payout = db.prepare('SELECT * FROM payouts WHERE fixed_customer_id = ?').get(id);
+  const payout = await pgQueryOne('SELECT * FROM payouts WHERE fixed_customer_id = $1', [id]);
 
   res.json({ membership, dues, payout });
 });
@@ -351,10 +492,10 @@ fixedChitRouter.post(
   '/memberships/:id/payout',
   requireAuth,
   requirePermission('payouts.manage'),
-  (req: AuthenticatedRequest, res) => {
+  async (req: AuthenticatedRequest, res) => {
     const id = Number(req.params.id);
     const schema = z.object({
-      payoutDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      payoutDate: z.iso.date(),
       paymentMethod: z.enum(['CASH', 'UPI', 'BANK_TRANSFER', 'CHEQUE', 'OTHER']),
       transactionRef: z.string().max(120).optional().nullable(),
       notes: z.string().max(500).optional().nullable(),
@@ -365,59 +506,80 @@ fixedChitRouter.post(
       return;
     }
 
-    const membership = db.prepare('SELECT * FROM fixed_customers WHERE id = ?').get(id) as
-      | {
-          id: number;
-          customer_id: number;
-          withdrawal_month: number;
-          payout_amount_paise: number;
-          payout_status: string;
-        }
-      | undefined;
-
-    if (!membership) {
-      res.status(404).json({ error: 'Fixed Chit membership not found' });
-      return;
-    }
-    if (membership.payout_status === 'PAID') {
-      res.status(409).json({ error: 'Payout has already been disbursed for this membership.' });
-      return;
-    }
-    const kycPayoutPolicy = db
-      .prepare('SELECT kyc_require_before_payout FROM company_settings LIMIT 1')
-      .get() as { kyc_require_before_payout?: number } | undefined;
-    if (kycPayoutPolicy?.kyc_require_before_payout) {
-      const custKyc = db.prepare('SELECT kyc_status FROM customers WHERE id = ?').get(membership.customer_id) as { kyc_status: string };
-      if (custKyc.kyc_status !== 'VERIFIED') {
-        res.status(403).json({
-          error: `Customer KYC must be VERIFIED before payout disbursement (current: ${custKyc.kyc_status}).`,
-        });
-        return;
-      }
-    }
-
     const d = parsed.data;
-    const payoutId = runInTransaction(() => {
-      const existingPayout = db
-        .prepare('SELECT id FROM payouts WHERE fixed_customer_id = ?')
-        .get(id);
-      if (existingPayout) {
-        throw new Error('Duplicate payout prevented.');
+    const today = businessNow().date;
+
+    const outcome = await runPgTransaction(async (client) => {
+      const membership = await pgQueryOne<{
+        id: number;
+        customer_id: number;
+        withdrawal_month: number;
+        payout_amount_paise: number;
+        payout_status: string;
+      }>('SELECT * FROM fixed_customers WHERE id = $1 FOR UPDATE', [id], client);
+
+      if (!membership) {
+        return { errorStatus: 404, error: 'Fixed Chit membership not found' };
+      }
+      if (membership.payout_status === 'PAID') {
+        return { errorStatus: 409, error: 'Payout has already been disbursed for this membership.' };
       }
 
-      const maxRow = db.prepare('SELECT COALESCE(MAX(id), 0) as maxId FROM payouts').get() as {
-        maxId: number;
-      };
-      const payoutCode = `PAYOUT-FX-${String(maxRow.maxId + 1).padStart(5, '0')}`;
+      const withdrawal = await pgQueryOne<{ due_date: string }>(
+        `SELECT due_date FROM fixed_dues
+         WHERE fixed_customer_id = $1 AND month_number = $2 AND is_withdrawal_month = TRUE`,
+        [id, membership.withdrawal_month],
+        client,
+      );
+      if (!withdrawal || membership.withdrawal_month < 2) {
+        return { errorStatus: 409, error: 'Check the withdrawal schedule before recording a payout.' };
+      }
+      if (today < withdrawal.due_date || d.payoutDate < withdrawal.due_date) {
+        return { errorStatus: 400, error: 'Payouts start on ' + withdrawal.due_date + '.' };
+      }
+      if (d.payoutDate > today) {
+        return { errorStatus: 400, error: 'The payout date cannot be in the future.' };
+      }
 
-      const insert = db
-        .prepare(
-          `INSERT INTO payouts (
-            payout_code, chit_category, customer_id, fixed_customer_id, month_number,
-            payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by
-          ) VALUES (?, 'FIXED', ?, ?, ?, ?, ?, ?, ?, 'PAID', ?, ?)`,
-        )
-        .run(
+      const kycPayoutPolicy = await pgQueryOne<{ kyc_require_before_payout?: boolean | number }>(
+        'SELECT kyc_require_before_payout FROM company_settings LIMIT 1',
+        [],
+        client,
+      );
+      if (kycPayoutPolicy?.kyc_require_before_payout) {
+        const custKyc = await pgQueryOne<{ kyc_status: string }>(
+          'SELECT kyc_status FROM customers WHERE id = $1',
+          [membership.customer_id],
+          client,
+        );
+        if (custKyc && custKyc.kyc_status !== 'VERIFIED') {
+          return {
+            errorStatus: 403,
+            error: `Customer KYC must be VERIFIED before payout disbursement (current: ${custKyc.kyc_status}).`,
+          };
+        }
+      }
+
+      const existingPayout = await pgQueryOne<{ id: number }>(
+        'SELECT id FROM payouts WHERE fixed_customer_id = $1',
+        [id],
+        client,
+      );
+      if (existingPayout) {
+        return { errorStatus: 409, error: 'Duplicate payout prevented.' };
+      }
+
+      const payoutId = await nextPgSequenceId('payouts', 'id', client);
+      const payoutCode = `PAYOUT-FX-${String(payoutId).padStart(5, '0')}`;
+
+      const payout = await pgQueryOne(
+        `INSERT INTO payouts (
+          id, payout_code, chit_category, customer_id, fixed_customer_id, month_number,
+          payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by
+        ) VALUES ($1, $2, 'FIXED', $3, $4, $5, $6, $7, $8, $9, 'PAID', $10, $11)
+        RETURNING *`,
+        [
+          payoutId,
           payoutCode,
           membership.customer_id,
           membership.id,
@@ -428,41 +590,171 @@ fixedChitRouter.post(
           d.transactionRef || null,
           d.notes || null,
           getActorUserId(req.user),
-        );
-
-      db.prepare(
-        `UPDATE fixed_customers
-         SET payout_status = 'PAID', payout_paid_date = ?, updated_at = datetime('now')
-         WHERE id = ?`,
-      ).run(d.payoutDate, membership.id);
-
-      db.prepare(
-        `INSERT INTO notifications (type, title, message, severity, related_entity_type, related_entity_id)
-         VALUES ('PAYOUT_REMINDER', ?, ?, 'SUCCESS', 'payouts', ?)`,
-      ).run(
-        `Fixed Chit Payout Completed (${payoutCode})`,
-        `Disbursed ₹${(membership.payout_amount_paise / 100).toLocaleString('en-IN')} for Month ${membership.withdrawal_month}.`,
-        Number(insert.lastInsertRowid),
+        ],
+        client,
       );
 
-      return Number(insert.lastInsertRowid);
+      await client.query(
+        `UPDATE fixed_customers
+         SET payout_status = 'PAID', payout_paid_date = $1, updated_at = NOW()
+         WHERE id = $2`,
+        [d.payoutDate, membership.id],
+      );
+
+      await client.query(
+        `INSERT INTO notifications (type, title, message, severity, related_entity_type, related_entity_id)
+         VALUES ('PAYOUT_REMINDER', $1, $2, 'SUCCESS', 'payouts', $3)`,
+        [
+          `Fixed Chit Payout Completed (${payoutCode})`,
+          `Disbursed ₹${(membership.payout_amount_paise / 100).toLocaleString('en-IN')} for Month ${membership.withdrawal_month}.`,
+          payoutId,
+        ],
+      );
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'FIXED_PAYOUT_DISBURSED',
+          entityType: 'payouts',
+          entityId: payoutId,
+          details: {
+            fixedCustomerId: id,
+            customerId: membership.customer_id,
+            payoutAmountPaise: membership.payout_amount_paise,
+            withdrawalMonth: membership.withdrawal_month,
+          },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { payout };
     });
 
-    recordAuditLog({
-      user: req.user,
-      action: 'FIXED_PAYOUT_DISBURSED',
-      entityType: 'payouts',
-      entityId: payoutId,
-      details: {
-        fixedCustomerId: id,
-        customerId: membership.customer_id,
-        payoutAmountPaise: membership.payout_amount_paise,
-        withdrawalMonth: membership.withdrawal_month,
-      },
-      ipAddress: req.ip,
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
+
+    res.status(201).json({ payout: outcome.payout });
+  },
+);
+
+fixedChitRouter.delete(
+  '/groups/:id',
+  requireAuth,
+  requirePermission('fixed_chit.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid Fixed Chit group ID.' });
+      return;
+    }
+
+    const outcome = await runPgTransaction(async (client) => {
+      const group = await pgQueryOne<{ id: number; group_code: string; group_name: string }>(
+        'SELECT id, group_code, group_name FROM fixed_groups WHERE id = $1 FOR UPDATE',
+        [id],
+        client,
+      );
+      if (!group) {
+        return { errorStatus: 404, error: 'Fixed Chit group not found.' };
+      }
+
+      const memCnt = await pgQueryOne<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM fixed_customers WHERE group_id = $1',
+        [id],
+        client,
+      );
+      if ((memCnt?.cnt ?? 0) > 0) {
+        return {
+          errorStatus: 409,
+          error: `Cannot delete Fixed Chit group ${group.group_name} because ${memCnt!.cnt} member record(s) exist. Remove eligible unpaid memberships first.`,
+        };
+      }
+
+      await client.query('DELETE FROM fixed_groups WHERE id = $1', [id]);
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'FIXED_GROUP_DELETED',
+          entityType: 'fixed_groups',
+          entityId: id,
+          details: { groupCode: group.group_code, groupName: group.group_name },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { deleted: true, group };
     });
 
-    const payout = db.prepare('SELECT * FROM payouts WHERE id = ?').get(payoutId);
-    res.status(201).json({ payout });
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
+    res.json({ ok: true, deletedGroup: outcome.group });
+  },
+);
+
+fixedChitRouter.delete(
+  '/memberships/:id',
+  requireAuth,
+  requirePermission('fixed_chit.manage'),
+  async (req: AuthenticatedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      res.status(400).json({ error: 'Invalid membership ID.' });
+      return;
+    }
+
+    const outcome = await runPgTransaction(async (client) => {
+      const membership = await pgQueryOne<{
+        id: number;
+        membership_code: string;
+        customer_id: number;
+        group_id: number;
+      }>('SELECT id, membership_code, customer_id, group_id FROM fixed_customers WHERE id = $1 FOR UPDATE', [id], client);
+      if (!membership) {
+        return { errorStatus: 404, error: 'Fixed Chit membership not found.' };
+      }
+
+      const deps = await pgQueryOne<{ pay_cnt: number; payout_cnt: number }>(
+        `SELECT
+          (SELECT COUNT(*) FROM payments WHERE fixed_customer_id = $1) AS pay_cnt,
+          (SELECT COUNT(*) FROM payouts WHERE fixed_customer_id = $1) AS payout_cnt`,
+        [id],
+        client,
+      );
+      if ((deps?.pay_cnt ?? 0) > 0 || (deps?.payout_cnt ?? 0) > 0) {
+        return {
+          errorStatus: 409,
+          error: `Cannot remove membership ${membership.membership_code} because ${deps?.pay_cnt ?? 0} payment(s) and ${deps?.payout_cnt ?? 0} payout(s) exist for accounting integrity.`,
+        };
+      }
+
+      await client.query('DELETE FROM fixed_dues WHERE fixed_customer_id = $1', [id]);
+      await client.query('DELETE FROM fixed_customers WHERE id = $1', [id]);
+
+      await recordAuditLog(
+        {
+          user: req.user,
+          action: 'FIXED_MEMBER_DELETED',
+          entityType: 'fixed_customers',
+          entityId: id,
+          details: { membershipCode: membership.membership_code, groupId: membership.group_id },
+          ipAddress: req.ip,
+        },
+        client,
+      );
+
+      return { deleted: true, membership };
+    });
+
+    if ('error' in outcome) {
+      res.status(outcome.errorStatus!).json({ error: outcome.error });
+      return;
+    }
+    res.json({ ok: true, deletedMembership: outcome.membership });
   },
 );

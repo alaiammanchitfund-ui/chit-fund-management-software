@@ -1,10 +1,10 @@
+import { t as tr } from '@/lib/language';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
   Clock,
   CreditCard,
-  Database,
   FileCheck2,
   FileWarning,
   IndianRupee,
@@ -143,7 +143,6 @@ export function DashboardPage({
   const [data, setData] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [seeding, setSeeding] = useState(false);
   const [kycFilter, setKycFilter] = useState<'ALL' | 'PENDING' | 'UNDER_REVIEW' | 'APPROVED' | 'REJECTED'>('ALL');
   const [kycQueueRows, setKycQueueRows] = useState<NonNullable<DashboardSummary['kyc']>['queue']>([]);
 
@@ -156,7 +155,7 @@ export function DashboardPage({
       setKycQueueRows(res.kyc?.queue || []);
       onDemoStateChange?.(res.hasDemoData);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load dashboard');
+      setError(err instanceof Error ? err.message : tr("Failed to load dashboard"));
     } finally {
       setLoading(false);
     }
@@ -178,20 +177,8 @@ export function DashboardPage({
     }
   };
 
-  const handleLoadDemo = async () => {
-    setSeeding(true);
-    try {
-      await api.post('/api/admin/demo-data/seed');
-      await loadSummary();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to seed demo data');
-    } finally {
-      setSeeding(false);
-    }
-  };
-
-  if (loading) return <LoadingState label="Loading financial dashboard..." />;
-  if (error || !data) return <ErrorBanner message={error || 'Unable to load'} onRetry={loadSummary} />;
+  if (loading) return <LoadingState label={tr("Loading financial dashboard...")} />;
+  if (error || !data) return <ErrorBanner message={error || tr("Unable to load")} onRetry={loadSummary} />;
 
   const { metrics, charts, lists } = data;
   const isEmptyDatabase =
@@ -201,52 +188,47 @@ export function DashboardPage({
 
   const summaryCards = [
     {
-      label: 'Total Customers',
+      label: tr("Total Customers"),
       value: String(metrics.totalCustomers),
-      sub: 'Active & registered members',
       icon: Users,
       accent: 'text-[#244A73] bg-[#244A73]/10',
       route: 'customers' as NavRoute,
     },
     {
-      label: 'Active Chit Groups',
+      label: tr("Active Chit Groups"),
       value: String(metrics.activeChitGroups),
-      sub: `${metrics.activeFixedGroups} Fixed · ${metrics.activeBidGroups} Bid`,
+      sub: `${metrics.activeFixedGroups} ${tr('Fixed Chit')} · ${metrics.activeBidGroups} ${tr('Bid Chit')}`,
       icon: Layers,
       accent: 'text-[#3676B8] bg-[#3676B8]/10',
       route: 'fixed-chit' as NavRoute,
     },
     {
-      label: 'Total Collection',
+      label: tr("Total collected"),
       value: <CurrencyText paise={metrics.totalCollectionPaise} />,
-      sub: 'Completed installment inflows',
       icon: IndianRupee,
       accent: 'text-[#16865C] bg-[#16865C]/10',
-      route: 'payments' as NavRoute,
+      route: 'fixed-chit' as NavRoute,
     },
     {
-      label: 'Total Outstanding',
+      label: tr("Unpaid balance"),
       value: <CurrencyText paise={metrics.totalOutstandingPaise} />,
-      sub: 'Open & overdue member dues',
       icon: Clock,
       accent: 'text-[#D99A28] bg-[#D99A28]/12',
-      route: 'payments' as NavRoute,
+      route: 'fixed-chit' as NavRoute,
     },
     {
-      label: 'Total Payouts',
+      label: tr("Total Payouts"),
       value: <CurrencyText paise={metrics.totalPayoutsPaise} />,
-      sub: 'Disbursed to winning members',
       icon: Wallet,
       accent: 'text-[#14243A] bg-[#14243A]/10',
-      route: 'reports' as NavRoute,
+      route: 'bid-chit' as NavRoute,
     },
     {
-      label: 'Pending Payments',
+      label: tr("Pending Payments"),
       value: String(metrics.pendingPaymentsCount),
-      sub: 'Installment dues awaiting payment',
       icon: CreditCard,
       accent: 'text-[#D94B4B] bg-[#D94B4B]/10',
-      route: 'payments' as NavRoute,
+      route: 'fixed-chit' as NavRoute,
     },
   ];
 
@@ -256,26 +238,13 @@ export function DashboardPage({
         <div className="bg-white border border-[#CBD5E1] rounded-lg p-5 shadow-card flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div>
             <h2 className="text-sm font-semibold text-[#182230]">
-              Clean Production Database Ready
+              {tr("Get started")}
             </h2>
-            <p className="text-xs text-[#758195] mt-1">
-              All dashboard figures are calculated live from database records. Start adding customers and chit groups, or load clearly-labeled sample demo data to evaluate workflows.
-            </p>
           </div>
           <div className="flex items-center gap-2.5 shrink-0">
-            <Button variant="secondary" size="sm" onClick={() => onNavigate('customers')}>
-              Add First Customer
+            <Button icon={<Users size={16} />} size="sm" onClick={() => onNavigate('customers')}>
+              {tr("Add First Customer")}
             </Button>
-            {hasPermission('settings.manage') && (
-              <Button
-                size="sm"
-                icon={<Database className="w-3.5 h-3.5" />}
-                onClick={handleLoadDemo}
-                loading={seeding}
-              >
-                Load Sample Demo Data
-              </Button>
-            )}
           </div>
         </div>
       )}
@@ -285,22 +254,22 @@ export function DashboardPage({
         {summaryCards.map((card) => {
           const Icon = card.icon;
           return (
-            <div
+            <button type="button"
               key={card.label}
               onClick={() => onNavigate(card.route)}
-              className="bg-white border border-[#E2E8F0] rounded-lg p-4 shadow-card hover:shadow-card-hover transition-all cursor-pointer flex items-start justify-between gap-3"
+              className="text-left bg-white border border-[#E2E8F0] rounded-lg p-4 shadow-card hover:shadow-card-hover transition-all cursor-pointer flex items-start justify-between gap-3"
             >
               <div>
-                <p className="text-xs font-medium text-[#758195]">{card.label}</p>
+                <p className="text-sm font-medium text-[#475569]">{card.label}</p>
                 <div className="text-xl font-bold text-[#182230] mt-1.5 tabular-nums">
                   {card.value}
                 </div>
-                <p className="text-[11px] text-[#758195] mt-1">{card.sub}</p>
+                {card.sub && <p className="text-[11px] text-[#758195] mt-1">{card.sub}</p>}
               </div>
               <div className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${card.accent}`}>
                 <Icon className="w-5 h-5" />
               </div>
-            </div>
+            </button>
           );
         })}
       </div>
@@ -311,11 +280,10 @@ export function DashboardPage({
           <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
             <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 shadow-card flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-[#758195]">Total KYC Verified</p>
+                <p className="text-sm font-medium text-[#475569]">{tr("KYC verified")}</p>
                 <div className="text-xl font-bold text-[#16865C] mt-1.5 tabular-nums">
                   {data.kyc.summary.verifiedCount}
                 </div>
-                <p className="text-[11px] text-[#758195] mt-1">All required documents approved</p>
               </div>
               <div className="w-9 h-9 rounded-lg bg-[#16865C]/10 text-[#16865C] flex items-center justify-center shrink-0">
                 <ShieldCheck className="w-4 h-4" />
@@ -324,11 +292,10 @@ export function DashboardPage({
 
             <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 shadow-card flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-[#758195]">KYC Pending Verification</p>
+                <p className="text-sm font-medium text-[#475569]">{tr("KYC awaiting review")}</p>
                 <div className="text-xl font-bold text-[#D99A28] mt-1.5 tabular-nums">
                   {data.kyc.summary.pendingVerificationCount}
                 </div>
-                <p className="text-[11px] text-[#758195] mt-1">Awaiting or under admin review</p>
               </div>
               <div className="w-9 h-9 rounded-lg bg-[#D99A28]/12 text-[#9A6700] flex items-center justify-center shrink-0">
                 <FileCheck2 className="w-4 h-4" />
@@ -337,11 +304,10 @@ export function DashboardPage({
 
             <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 shadow-card flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-[#758195]">Rejected Documents</p>
+                <p className="text-sm font-medium text-[#475569]">{tr("Rejected Documents")}</p>
                 <div className="text-xl font-bold text-[#D94B4B] mt-1.5 tabular-nums">
                   {data.kyc.summary.rejectedDocumentsCount}
                 </div>
-                <p className="text-[11px] text-[#758195] mt-1">Requiring customer re-upload</p>
               </div>
               <div className="w-9 h-9 rounded-lg bg-[#D94B4B]/10 text-[#D94B4B] flex items-center justify-center shrink-0">
                 <ShieldAlert className="w-4 h-4" />
@@ -350,11 +316,10 @@ export function DashboardPage({
 
             <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 shadow-card flex items-start justify-between gap-3">
               <div>
-                <p className="text-xs font-medium text-[#758195]">Incomplete KYC</p>
+                <p className="text-sm font-medium text-[#475569]">{tr("Incomplete KYC")}</p>
                 <div className="text-xl font-bold text-[#244A73] mt-1.5 tabular-nums">
                   {data.kyc.summary.incompleteCount}
                 </div>
-                <p className="text-[11px] text-[#758195] mt-1">Not submitted or missing documents</p>
               </div>
               <div className="w-9 h-9 rounded-lg bg-[#3676B8]/10 text-[#244A73] flex items-center justify-center shrink-0">
                 <FileWarning className="w-4 h-4" />
@@ -363,21 +328,21 @@ export function DashboardPage({
           </div>
 
           <Card
-            title="Customer KYC Verification Queue"
-            subtitle="Review submitted identity documents and verify customer KYC status"
+            title={tr("KYC review")}
             action={
               <div className="flex flex-wrap items-center gap-1.5">
                 {(['ALL', 'PENDING', 'UNDER_REVIEW', 'APPROVED', 'REJECTED'] as const).map((f) => (
                   <button
+                    type="button"
                     key={f}
                     onClick={() => void handleKycFilterChange(f)}
-                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer ${
+                    className={`min-h-10 sm:min-h-8 px-3 py-1.5 text-[11px] font-semibold rounded-md border transition-colors cursor-pointer ${
                       kycFilter === f
                         ? 'bg-[#14243A] text-white border-[#14243A]'
                         : 'bg-white text-[#475569] border-[#CBD5E1] hover:bg-[#F8FAFC]'
                     }`}
                   >
-                    {f === 'ALL' ? 'All' : f.replace(/_/g, ' ')}
+                    {f === 'ALL' ? tr("All") : f.replace(/_/g, ' ')}
                   </button>
                 ))}
               </div>
@@ -386,19 +351,19 @@ export function DashboardPage({
           >
             {kycQueueRows.length === 0 ? (
               <p className="p-5 text-xs text-[#758195]">
-                No KYC submissions match the selected filter.
+                {tr("No KYC submissions match the selected filter.")}
               </p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs text-left">
                   <thead className="bg-[#F8FAFC] border-b border-[#E2E8F0] text-[#758195] text-[11px] uppercase">
                     <tr>
-                      <th className="px-4 py-2.5">Customer Name</th>
-                      <th className="px-4 py-2.5">Customer ID</th>
-                      <th className="px-4 py-2.5">Submitted Date</th>
-                      <th className="px-4 py-2.5">Documents</th>
-                      <th className="px-4 py-2.5">Status</th>
-                      <th className="px-4 py-2.5 text-right">Action</th>
+                      <th className="px-4 py-2.5">{tr("Customer Name")}</th>
+                      <th className="px-4 py-2.5">{tr("Customer ID")}</th>
+                      <th className="px-4 py-2.5">{tr("Submitted Date")}</th>
+                      <th className="px-4 py-2.5">{tr("Documents")}</th>
+                      <th className="px-4 py-2.5">{tr("Status")}</th>
+                      <th className="px-4 py-2.5 text-right">{tr("Action")}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E2E8F0]">
@@ -415,7 +380,7 @@ export function DashboardPage({
                         </td>
                         <td className="px-4 py-2.5">
                           <span className="font-medium">
-                            {row.approved_count}/{row.document_count} approved
+                            {row.approved_count}/{row.document_count} {tr("approved")}
                           </span>
                           <div className="text-[10px] text-[#758195] truncate max-w-[220px]">
                             {row.document_types}
@@ -431,7 +396,7 @@ export function DashboardPage({
                               else onNavigate('customers');
                             }}
                           >
-                            View Details
+                            {tr("View Details")}
                           </Button>
                         </td>
                       </tr>
@@ -447,53 +412,50 @@ export function DashboardPage({
       {/* 4 Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <Card
-          title="Monthly Collection"
-          subtitle="Completed Fixed Chit vs Bid Chit collections by month"
+          title={tr("Monthly collections")}
         >
           <MonthlyCollectionChart data={charts.monthlyCollection} />
         </Card>
 
         <Card
-          title="Payment Status Distribution"
-          subtitle="Breakdown of recorded payments by verification status"
+          title={tr("Payment status")}
         >
           <PaymentStatusChart data={charts.paymentStatusDistribution} />
         </Card>
 
         <Card
-          title="Fixed Chit vs Bid Chit Overview"
-          subtitle="Active memberships and collected totals across both chit models"
+          title={tr("Fixed and bid chits")}
         >
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-2">
             <div className="p-4 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC]">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#14243A]">Fixed Chit (A–D)</span>
+                <span className="text-xs font-semibold text-[#14243A]">{tr("Fixed Chit (A–D)")}</span>
                 <Layers className="w-4 h-4 text-[#14243A]" />
               </div>
               <div className="text-lg font-bold text-[#182230] mt-2 tabular-nums">
                 <CurrencyText paise={charts.chitComparison.fixed.collectedPaise} />
               </div>
               <div className="text-[11px] text-[#758195] mt-1">
-                {charts.chitComparison.fixed.groups} active groups · {charts.chitComparison.fixed.members} active members
+                {charts.chitComparison.fixed.groups} {tr("active groups ·")} {charts.chitComparison.fixed.members} {tr("active members")}
               </div>
             </div>
 
             <div className="p-4 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC]">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[#244A73]">Bid Chit (1L–4.8L)</span>
+                <span className="text-xs font-semibold text-[#244A73]">{tr("Bid Chit (1L–4.8L)")}</span>
                 <TrendingUp className="w-4 h-4 text-[#3676B8]" />
               </div>
               <div className="text-lg font-bold text-[#182230] mt-2 tabular-nums">
                 <CurrencyText paise={charts.chitComparison.bid.collectedPaise} />
               </div>
               <div className="text-[11px] text-[#758195] mt-1">
-                {charts.chitComparison.bid.groups} active groups · {charts.chitComparison.bid.members} active members
+                {charts.chitComparison.bid.groups} {tr("active groups ·")} {charts.chitComparison.bid.members} {tr("active members")}
               </div>
             </div>
           </div>
         </Card>
 
-        <Card title="Monthly Payout Trends" subtitle="Disbursements completed by month">
+        <Card title={tr("Monthly payouts")}>
           <MonthlyPayoutChart data={charts.monthlyPayouts} />
         </Card>
       </div>
@@ -501,24 +463,23 @@ export function DashboardPage({
       {/* Operational Lists */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <Card
-          title="Recent Payments"
+          title={tr("Recent Payments")}
           action={
-            <Button variant="ghost" size="sm" onClick={() => onNavigate('payments')}>
-              View all <ArrowUpRight className="w-3.5 h-3.5" />
+            <Button variant="ghost" size="sm" onClick={() => onNavigate('customers')}>
+              {tr("View customers")} <ArrowUpRight className="w-3.5 h-3.5" />
             </Button>
           }
           noPadding
         >
           {lists.recentPayments.length === 0 ? (
-            <p className="p-5 text-xs text-[#758195]">No payments recorded yet.</p>
+            <p className="p-5 text-xs text-[#758195]">{tr("No payments recorded yet.")}</p>
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
               {lists.recentPayments.map((p) => (
                 <div key={p.id} className="px-5 py-3 flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-[#182230] truncate">
-                      {p.customer_name}{' '}
-                      {p.is_demo ? <Badge tone="warning">DEMO</Badge> : null}
+                      {p.customer_name}
                     </div>
                     <div className="text-[11px] text-[#758195]">
                       {p.payment_code} · {p.chit_category} M{p.month_number} · {p.payment_date}
@@ -537,16 +498,16 @@ export function DashboardPage({
         </Card>
 
         <Card
-          title="Pending Payment Alerts"
+          title={tr("Pending payments")}
           action={
-            <Button variant="ghost" size="sm" onClick={() => onNavigate('payments')}>
-              Collect <ArrowUpRight className="w-3.5 h-3.5" />
+            <Button variant="ghost" size="sm" onClick={() => onNavigate('fixed-chit')}>
+              {tr("Collect")} <ArrowUpRight className="w-3.5 h-3.5" />
             </Button>
           }
           noPadding
         >
           {lists.pendingPaymentAlerts.length === 0 ? (
-            <p className="p-5 text-xs text-[#758195]">No pending dues right now.</p>
+            <p className="p-5 text-xs text-[#758195]">{tr("No pending dues right now.")}</p>
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
               {lists.pendingPaymentAlerts.map((a) => (
@@ -561,7 +522,7 @@ export function DashboardPage({
                         {a.customer_name}
                       </div>
                       <div className="text-[11px] text-[#758195] truncate">
-                        {a.group_name} · Month {a.month_number} · Due {a.due_date}
+                        {a.group_name} {tr("· Month")} {a.month_number} {tr("· Due")} {a.due_date}
                       </div>
                     </div>
                   </div>
@@ -579,20 +540,20 @@ export function DashboardPage({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <Card title="Upcoming Fixed Payouts" noPadding>
+        <Card title={tr("Upcoming Fixed Payouts")} noPadding>
           {lists.upcomingPayouts.length === 0 ? (
-            <p className="p-5 text-xs text-[#758195]">No upcoming payouts scheduled.</p>
+            <p className="p-5 text-xs text-[#758195]">{tr("No upcoming payouts scheduled.")}</p>
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
               {lists.upcomingPayouts.map((po) => (
-                <div key={po.id} className="px-5 py-3 flex items-center justify-between">
-                  <div>
-                    <div className="text-xs font-semibold text-[#182230]">{po.customer_name}</div>
+                <div key={po.id} className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#182230] truncate">{po.customer_name}</div>
                     <div className="text-[11px] text-[#758195]">
-                      Series {po.series_code} · Month {po.withdrawal_month} ({po.expected_payout_date})
+                      {tr("Series")} {po.series_code} {tr("· Month")} {po.withdrawal_month} ({po.expected_payout_date})
                     </div>
                   </div>
-                  <div className="text-xs font-bold text-[#14243A] tabular-nums">
+                  <div className="text-xs font-bold text-[#14243A] tabular-nums shrink-0">
                     <CurrencyText paise={po.payout_amount_paise} />
                   </div>
                 </div>
@@ -601,29 +562,29 @@ export function DashboardPage({
           )}
         </Card>
 
-        <Card title="Recently Registered Customers" noPadding>
+        <Card title={tr("New customers")} noPadding>
           {lists.recentCustomers.length === 0 ? (
-            <p className="p-5 text-xs text-[#758195]">No customers registered yet.</p>
+            <p className="p-5 text-xs text-[#758195]">{tr("No customers registered yet.")}</p>
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
               {lists.recentCustomers.map((c) => (
-                <div key={c.id} className="px-5 py-3 flex items-center justify-between">
-                  <div>
-                    <div className="text-xs font-semibold text-[#182230]">{c.full_name}</div>
-                    <div className="text-[11px] text-[#758195]">
+                <div key={c.id} className="px-4 sm:px-5 py-3 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[#182230] truncate">{c.full_name}</div>
+                    <div className="text-[11px] text-[#758195] truncate">
                       {c.customer_code} · {c.mobile}
                     </div>
                   </div>
-                  {statusBadge(c.status)}
+                  <div className="shrink-0">{statusBadge(c.status)}</div>
                 </div>
               ))}
             </div>
           )}
         </Card>
 
-        <Card title="Recent Admin Activities" noPadding>
+        <Card title={tr("Recent activity")} noPadding>
           {lists.recentActivities.length === 0 ? (
-            <p className="p-5 text-xs text-[#758195]">No audit events recorded yet.</p>
+            <p className="p-5 text-xs text-[#758195]">{tr("No audit events recorded yet.")}</p>
           ) : (
             <div className="divide-y divide-[#E2E8F0]">
               {lists.recentActivities.map((act) => (

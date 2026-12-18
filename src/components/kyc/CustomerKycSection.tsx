@@ -1,23 +1,24 @@
+import { t as tr } from '@/lib/language';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  CircleMinus,
   Clock,
+  CreditCard,
   Eye,
   FileText,
+  Fingerprint,
   History,
   Image as ImageIcon,
-  RefreshCw,
   ShieldCheck,
   Trash2,
   UploadCloud,
-  XCircle,
 } from 'lucide-react';
 import { api, isApiPreviewMode } from '@/lib/api';
 import {
   Badge,
   Button,
-  Card,
   ConfirmDialog,
   ErrorBanner,
   InputField,
@@ -28,18 +29,27 @@ import {
 } from '@/components/ui/Primitives';
 import { useAuth } from '@/context/AuthContext';
 import type {
-  CustomerDocumentRecord,
   CustomerKycStatus,
-  KycAuditLogRecord,
   KycDocumentCategory,
   KycIdentityMode,
   KycVerificationStatus,
+  SimpleKycStatus,
 } from '@shared/types';
 import {
   KYC_ALLOWED_MIME_TYPES,
   KYC_MAX_FILE_SIZE_BYTES,
   type KycEvaluationResult,
 } from '@shared/kycEngine';
+
+export interface SimpleKycItemSummary {
+  status: SimpleKycStatus;
+  maskedNumber: string | null;
+  rejectionReason: string | null;
+  updatedAt: string | null;
+  verifiedByName: string | null;
+  documentAvailable: boolean;
+  document: CustomerKycSummaryResponse['documents'][number] | null;
+}
 
 export interface CustomerKycSummaryResponse {
   customer: {
@@ -52,6 +62,8 @@ export interface CustomerKycSummaryResponse {
     consentGiven: boolean;
     consentAt: string | null;
   };
+  aadhaar: SimpleKycItemSummary;
+  pan: SimpleKycItemSummary;
   evaluation: KycEvaluationResult;
   categories: KycDocumentCategory[];
   documents: Array<{
@@ -98,6 +110,17 @@ export interface CustomerKycSummaryResponse {
   }>;
 }
 
+const SIMPLE_STATUS_LABELS: Record<string, string> = {
+  NOT_SUBMITTED: 'Not Submitted',
+  INCOMPLETE: 'Pending Verification',
+  PENDING_VERIFICATION: 'Pending Verification',
+  PENDING: 'Pending Verification',
+  UNDER_REVIEW: 'Pending Verification',
+  VERIFIED: 'Verified',
+  APPROVED: 'Verified',
+  REJECTED: 'Rejected',
+};
+
 export function kycStatusBadge(status: string) {
   const s = (status || 'NOT_SUBMITTED').toUpperCase();
   const toneMap: Record<string, BadgeTone> = {
@@ -105,18 +128,38 @@ export function kycStatusBadge(status: string) {
     APPROVED: 'success',
     PENDING_VERIFICATION: 'warning',
     PENDING: 'warning',
-    UNDER_REVIEW: 'info',
+    UNDER_REVIEW: 'warning',
     INCOMPLETE: 'warning',
     REJECTED: 'danger',
     NOT_SUBMITTED: 'neutral',
   };
-  return <Badge tone={toneMap[s] || 'neutral'}>{s.replace(/_/g, ' ')}</Badge>;
+  const icon =
+    s === 'VERIFIED' || s === 'APPROVED' ? (
+      <CheckCircle2 className="w-3.5 h-3.5 text-[#16865C]" aria-hidden="true" />
+    ) : s === 'REJECTED' ? (
+      <AlertCircle className="w-3.5 h-3.5 text-[#D94B4B]" aria-hidden="true" />
+    ) : s === 'NOT_SUBMITTED' ? (
+      <CircleMinus className="w-3.5 h-3.5 text-[#64748B]" aria-hidden="true" />
+    ) : (
+      <Clock className="w-3.5 h-3.5 text-[#B45309]" aria-hidden="true" />
+    );
+  return (
+    <Badge tone={toneMap[s] || 'neutral'}>
+      {icon}
+      <span>{tr(SIMPLE_STATUS_LABELS[s] || s.replace(/_/g, ' '))}</span>
+    </Badge>
+  );
 }
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDateTime(value: string | null | undefined): string {
+  if (!value) return tr('Not Available');
+  return value.replace('T', ' ').slice(0, 16);
 }
 
 function uploadFileWithProgress(
@@ -126,7 +169,7 @@ function uploadFileWithProgress(
 ): Promise<unknown> {
   if (isApiPreviewMode() && !import.meta.env.DEV) {
     return Promise.reject(
-      new Error('Read-only preview mode: Sign in with administrator credentials to upload documents.'),
+      new Error(tr('Read-only preview mode: Sign in with administrator credentials to upload documents.')),
     );
   }
   return new Promise((resolve, reject) => {
@@ -156,7 +199,7 @@ function uploadFileWithProgress(
       }
     };
 
-    xhr.onerror = () => reject(new Error('Network error during document upload.'));
+    xhr.onerror = () => reject(new Error(tr('Network error during document upload.')));
     xhr.send(formData);
   });
 }
@@ -174,13 +217,24 @@ export function CustomerKycSection({
   const [data, setData] = useState<CustomerKycSummaryResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [maxFileBytes, setMaxFileBytes] = useState(KYC_MAX_FILE_SIZE_BYTES);
 
-  // Upload state
-  const [selectedDocType, setSelectedDocType] = useState('AADHAAR_FRONT');
-  const [optionalIdNumber, setOptionalIdNumber] = useState('');
-  const [consentChecked, setConsentChecked] = useState(false);
-  const [dragActive, setDragActive] = useState(false);
+  // Independent status update controls for Aadhaar and PAN
+  const [aadhaarDraftStatus, setAadhaarDraftStatus] = useState<SimpleKycStatus>('NOT_SUBMITTED');
+  const [aadhaarRejectReason, setAadhaarRejectReason] = useState('');
+  const [aadhaarIdInput, setAadhaarIdInput] = useState('');
+  const [savingAadhaar, setSavingAadhaar] = useState(false);
+
+  const [panDraftStatus, setPanDraftStatus] = useState<SimpleKycStatus>('NOT_SUBMITTED');
+  const [panRejectReason, setPanRejectReason] = useState('');
+  const [panIdInput, setPanIdInput] = useState('');
+  const [savingPan, setSavingPan] = useState(false);
+
+  // Upload Modal state (clean per-document upload for Aadhaar or PAN)
+  const [uploadTarget, setUploadTarget] = useState<'AADHAAR_FRONT' | 'PAN_CARD' | null>(null);
+  const [uploadIdNumber, setUploadIdNumber] = useState('');
+  const [consentChecked, setConsentChecked] = useState(true);
   const [queuedFile, setQueuedFile] = useState<File | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -195,16 +249,9 @@ export function CustomerKycSection({
     signedUrl: string;
     expiresAt: string;
     verificationStatus: KycVerificationStatus;
-    rejectionReason: string | null;
     maskedIdNumber: string | null;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-
-  // Reject / Review modal state
-  const [rejectDocId, setRejectDocId] = useState<number | null>(null);
-  const [rejectReason, setRejectReason] = useState('');
-  const [requestReupload, setRequestReupload] = useState(true);
-  const [reviewing, setReviewing] = useState(false);
 
   // Delete confirmation
   const [deleteDocId, setDeleteDocId] = useState<number | null>(null);
@@ -221,10 +268,13 @@ export function CustomerKycSection({
         api.get<{ maxFileSizeBytes: number }>('/api/kyc/categories'),
       ]);
       setData(summary);
-      setConsentChecked(summary.customer.consentGiven);
+      setAadhaarDraftStatus(summary.aadhaar?.status || 'NOT_SUBMITTED');
+      setAadhaarRejectReason(summary.aadhaar?.rejectionReason || '');
+      setPanDraftStatus(summary.pan?.status || 'NOT_SUBMITTED');
+      setPanRejectReason(summary.pan?.rejectionReason || '');
       setMaxFileBytes(catRes.maxFileSizeBytes || KYC_MAX_FILE_SIZE_BYTES);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load KYC data');
+      setError(err instanceof Error ? err.message : tr('Failed to load KYC data'));
     } finally {
       setLoading(false);
     }
@@ -234,10 +284,53 @@ export function CustomerKycSection({
     void loadKyc();
   }, [loadKyc]);
 
+  useEffect(() => {
+    const url = previewDoc?.signedUrl;
+    return () => {
+      if (url?.startsWith('blob:')) URL.revokeObjectURL(url);
+    };
+  }, [previewDoc?.signedUrl]);
+
+  const handleSaveSimpleStatus = async (category: 'AADHAAR' | 'PAN') => {
+    setError(null);
+    setSuccessMsg(null);
+    const isAadhaar = category === 'AADHAAR';
+    const status = isAadhaar ? aadhaarDraftStatus : panDraftStatus;
+    const rejectionReason = isAadhaar ? aadhaarRejectReason : panRejectReason;
+    const idNumber = isAadhaar ? aadhaarIdInput : panIdInput;
+
+    if (isAadhaar) setSavingAadhaar(true);
+    else setSavingPan(true);
+
+    try {
+      const updated = await api.patch<CustomerKycSummaryResponse>(
+        `/api/kyc/customers/${customerId}/status`,
+        {
+          documentCategory: category,
+          status,
+          rejectionReason: status === 'REJECTED' ? rejectionReason.trim() || null : null,
+          idNumber: idNumber.trim() || null,
+        },
+      );
+      setData(updated);
+      if (isAadhaar) setAadhaarIdInput('');
+      else setPanIdInput('');
+      setSuccessMsg(
+        `${isAadhaar ? tr('Aadhaar Card') : tr('PAN Card')} ${tr('KYC status updated successfully.')}`,
+      );
+      onStatusChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tr('Failed to update KYC status'));
+    } finally {
+      if (isAadhaar) setSavingAadhaar(false);
+      else setSavingPan(false);
+    }
+  };
+
   const validateAndQueueFile = (file: File) => {
     setUploadError(null);
     if (!KYC_ALLOWED_MIME_TYPES.includes(file.type as (typeof KYC_ALLOWED_MIME_TYPES)[number])) {
-      setUploadError('Invalid file format. Only JPG, JPEG, PNG, and PDF files are permitted.');
+      setUploadError(tr('Invalid file format. Only JPG, JPEG, PNG, and PDF files are permitted.'));
       return;
     }
     if (file.size > maxFileBytes) {
@@ -250,12 +343,13 @@ export function CustomerKycSection({
   };
 
   const handleUploadSubmit = async () => {
+    if (!uploadTarget) return;
     if (!queuedFile) {
-      setUploadError('Select or drop a document file first.');
+      setUploadError(tr('Select a document file first.'));
       return;
     }
     if (!consentChecked) {
-      setUploadError('Please confirm customer KYC consent before uploading identity documents.');
+      setUploadError(tr('Please confirm customer KYC consent before uploading identity documents.'));
       return;
     }
 
@@ -264,38 +358,24 @@ export function CustomerKycSection({
     try {
       const formData = new FormData();
       formData.append('file', queuedFile);
-      formData.append('documentType', selectedDocType);
+      formData.append('documentType', uploadTarget);
       formData.append('consentGiven', String(consentChecked));
-      if (optionalIdNumber.trim()) {
-        formData.append('idNumber', optionalIdNumber.trim());
+      if (uploadIdNumber.trim()) {
+        formData.append('idNumber', uploadIdNumber.trim());
       }
 
       await uploadFileWithProgress(customerId, formData, setUploadProgress);
       setQueuedFile(null);
-      setOptionalIdNumber('');
+      setUploadIdNumber('');
       setUploadProgress(null);
+      setUploadTarget(null);
       if (fileInputRef.current) fileInputRef.current.value = '';
+      setSuccessMsg(tr('Document uploaded to private storage and marked Pending Verification.'));
       await loadKyc();
       onStatusChanged?.();
     } catch (err) {
       setUploadProgress(null);
-      setUploadError(err instanceof Error ? err.message : 'Upload failed');
-    }
-  };
-
-  const handlePreferenceChange = async (
-    identityMode: KycIdentityMode,
-    alternativeIdType?: string | null,
-  ) => {
-    try {
-      await api.patch(`/api/kyc/customers/${customerId}/preferences`, {
-        identityMode,
-        alternativeIdType: alternativeIdType ?? data?.customer.alternativeIdType ?? 'PASSPORT',
-      });
-      await loadKyc();
-      onStatusChanged?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update identity preference');
+      setUploadError(err instanceof Error ? err.message : tr('Upload failed'));
     }
   };
 
@@ -306,49 +386,30 @@ export function CustomerKycSection({
       const res = await api.post<{ signedUrl: string; expiresAt: string; fileType: string }>(
         `/api/kyc/documents/${doc.id}/signed-url`,
       );
-      const label =
-        data?.categories.find((c) => c.code === doc.document_type)?.label || doc.document_type;
+      const label = doc.document_type === 'PAN_CARD' ? tr('PAN Card') : tr('Aadhaar Card');
+      let previewUrl = res.signedUrl;
+      if (import.meta.env.DEV && isApiPreviewMode()) {
+        const file = await fetch(previewUrl, {
+          headers: { 'X-Dev-Preview': '1' },
+          mode: 'same-origin',
+        });
+        if (!file.ok) throw new Error(tr('Unable to load the document. Please reopen the preview.'));
+        previewUrl = URL.createObjectURL(await file.blob());
+      }
       setPreviewDoc({
         id: doc.id,
         fileName: doc.file_name,
         documentLabel: label,
         fileType: res.fileType,
-        signedUrl: res.signedUrl,
+        signedUrl: previewUrl,
         expiresAt: res.expiresAt,
         verificationStatus: doc.verification_status,
-        rejectionReason: doc.rejection_reason,
         maskedIdNumber: doc.masked_id_number,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to generate secure preview link');
+      setError(err instanceof Error ? err.message : tr('Unable to generate secure preview link'));
     } finally {
       setPreviewLoading(false);
-    }
-  };
-
-  const handleReviewDecision = async (
-    docId: number,
-    decision: 'UNDER_REVIEW' | 'APPROVED' | 'REJECTED',
-    reason?: string,
-    reupload?: boolean,
-  ) => {
-    setReviewing(true);
-    setError(null);
-    try {
-      await api.post(`/api/kyc/documents/${docId}/review`, {
-        decision,
-        rejectionReason: reason,
-        requestReupload: reupload,
-      });
-      setRejectDocId(null);
-      setRejectReason('');
-      setPreviewDoc(null);
-      await loadKyc();
-      onStatusChanged?.();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update verification status');
-    } finally {
-      setReviewing(false);
     }
   };
 
@@ -361,166 +422,345 @@ export function CustomerKycSection({
       await loadKyc();
       onStatusChanged?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to remove document');
+      setError(err instanceof Error ? err.message : tr('Failed to remove document'));
     } finally {
       setDeleting(false);
     }
   };
 
-  if (loading) return <LoadingState label="Loading KYC documents..." />;
-  if (!data) return <ErrorBanner message={error || 'Unable to load KYC'} onRetry={loadKyc} />;
+  if (loading) return <LoadingState label={tr('Loading KYC details...')} />;
+  if (!data) return <ErrorBanner message={error || tr('Unable to load KYC')} onRetry={loadKyc} />;
 
-  const { customer, evaluation, categories, documents, versionHistory, auditLogs } = data;
-  const activeCategories = categories.filter((c) => c.isActive);
-  const altCategories = activeCategories.filter((c) => c.isAlternativeId);
-  const docMap = new Map(documents.map((d) => [d.document_type, d]));
+  const { aadhaar, pan, evaluation, auditLogs } = data;
   const canManage = hasPermission('customers.manage');
   const canVerify = hasPermission('kyc.verify');
 
-  const categoryLabel = (code: string) =>
-    categories.find((c) => c.code === code)?.label || code.replace(/_/g, ' ');
-
-  return (
-    <div className="space-y-5">
-      {error && <ErrorBanner message={error} />}
-
-      {/* KYC Overall Status & Completion Header */}
-      <div className="p-4 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <ShieldCheck className="w-5 h-5 text-[#14243A]" />
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-bold text-[#182230]">Overall KYC Status</span>
-                {kycStatusBadge(evaluation.overallStatus)}
+  const renderKycCard = (params: {
+    key: 'AADHAAR' | 'PAN';
+    title: string;
+    subtitle: string;
+    item: SimpleKycItemSummary;
+    draftStatus: SimpleKycStatus;
+    setDraftStatus: (s: SimpleKycStatus) => void;
+    rejectReason: string;
+    setRejectReason: (r: string) => void;
+    idInput: string;
+    setIdInput: (v: string) => void;
+    idPlaceholder: string;
+    saving: boolean;
+    docTypeCode: 'AADHAAR_FRONT' | 'PAN_CARD';
+  }) => {
+    const doc = params.item.document;
+    const CardIcon = params.key === 'AADHAAR' ? Fingerprint : CreditCard;
+    return (
+      <div className="border border-[#E2E8F0] rounded-lg p-4 bg-white flex flex-col justify-between gap-3.5">
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-[#14243A]/8 text-[#14243A] flex items-center justify-center shrink-0">
+                <CardIcon className="w-4 h-4" />
               </div>
-              <p className="text-[11px] text-[#758195] mt-0.5">
-                {evaluation.approvedRequiredCount} of {evaluation.requiredDocumentCodes.length} required documents approved ({evaluation.completionPercentage}%)
-              </p>
+              <div>
+                <h4 className="text-sm font-bold text-[#14243A]">{params.title}</h4>
+                <p className="text-[11px] text-[#758195]">{params.subtitle}</p>
+              </div>
             </div>
+            {kycStatusBadge(params.item.status)}
           </div>
 
-          <div className="flex items-center gap-2 flex-wrap">
-            {canManage && (
-              <>
-                <select
-                  value={customer.identityMode}
-                  onChange={(e) =>
-                    handlePreferenceChange(
-                      e.target.value as KycIdentityMode,
-                      customer.alternativeIdType,
-                    )
-                  }
-                  className="px-2.5 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#182230]"
-                >
-                  <option value="AADHAAR_AND_PAN">Aadhaar (Front & Back) + PAN</option>
-                  <option value="ALTERNATIVE_ID_AND_PAN">Alternative Gov ID + PAN (No Aadhaar)</option>
-                </select>
-                {customer.identityMode === 'ALTERNATIVE_ID_AND_PAN' && altCategories.length > 0 && (
-                  <select
-                    value={customer.alternativeIdType || altCategories[0].code}
-                    onChange={(e) =>
-                      handlePreferenceChange('ALTERNATIVE_ID_AND_PAN', e.target.value)
-                    }
-                    className="px-2.5 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded-md text-[#182230]"
-                  >
-                    {altCategories.map((ac) => (
-                      <option key={ac.code} value={ac.code}>
-                        {ac.label}
-                      </option>
-                    ))}
-                  </select>
+          {params.item.status === 'NOT_SUBMITTED' && !doc && (
+            <div className="px-3 py-2 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] text-xs text-[#64748B] flex items-center gap-2">
+              <CircleMinus className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {params.key === 'AADHAAR'
+                  ? tr('Aadhaar verification has not been submitted.')
+                  : tr('PAN verification has not been submitted.')}
+              </span>
+            </div>
+          )}
+
+          <div className="p-3 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] text-xs space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#758195]">{tr('Verification Status')}</span>
+              <span className="font-semibold text-[#182230]">
+                {tr(SIMPLE_STATUS_LABELS[params.item.status] || params.item.status)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#758195]">{tr('Masked Number')}</span>
+              <span className="font-mono font-medium text-[#14243A]">
+                {params.item.maskedNumber || tr('Not Provided')}
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#758195]">{tr('Document Availability')}</span>
+              <span className="font-medium text-[#182230]">
+                {doc ? (
+                  <span className="inline-flex items-center gap-1 text-[#16865C]">
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    {tr('Uploaded (Private Storage)')}
+                  </span>
+                ) : (
+                  <span className="text-[#758195]">{tr('No document uploaded')}</span>
                 )}
-              </>
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[#758195]">{tr('Last Updated')}</span>
+              <span className="text-[#182230]">{formatDateTime(params.item.updatedAt)}</span>
+            </div>
+            {params.item.verifiedByName && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[#758195]">{tr('Reviewed By')}</span>
+                <span className="text-[#182230]">{params.item.verifiedByName}</span>
+              </div>
+            )}
+            {params.item.status === 'REJECTED' && params.item.rejectionReason && (
+              <div className="mt-1.5 p-2 rounded bg-[#D94B4B]/10 text-[#B91C1C] font-medium">
+                {tr('Rejection Reason:')} {params.item.rejectionReason}
+              </div>
             )}
           </div>
+
+          {/* Document File Box */}
+          {doc && (
+            <div className="p-2.5 rounded-md border border-[#E2E8F0] bg-white flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                {doc.file_type === 'application/pdf' ? (
+                  <FileText className="w-4 h-4 text-[#D94B4B] shrink-0" />
+                ) : (
+                  <ImageIcon className="w-4 h-4 text-[#3676B8] shrink-0" />
+                )}
+                <div className="min-w-0">
+                  <div className="font-medium text-[#182230] truncate">{doc.file_name}</div>
+                  <div className="text-[11px] text-[#758195]">
+                    {formatFileSize(doc.file_size)} · v{doc.version_number}
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={previewLoading}
+                  icon={<Eye className="w-3.5 h-3.5" />}
+                  onClick={() => handleOpenPreview(doc)}
+                >
+                  {tr('View')}
+                </Button>
+                {canManage && doc.verification_status !== 'APPROVED' && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title={tr('Remove unapproved document')}
+                    onClick={() => setDeleteDocId(doc.id)}
+                  >
+                    <Trash2 className="w-3.5 h-3.5 text-[#D94B4B]" />
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {canManage && (
+            <div>
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<UploadCloud className="w-3.5 h-3.5" />}
+                onClick={() => {
+                  setUploadTarget(params.docTypeCode);
+                  setQueuedFile(null);
+                  setUploadIdNumber('');
+                  setUploadError(null);
+                }}
+              >
+                {doc ? tr('Replace Document File') : tr('Upload Document File')}
+              </Button>
+            </div>
+          )}
         </div>
 
-        {/* Progress Bar */}
-        <div className="w-full h-2 bg-[#E2E8F0] rounded-full overflow-hidden">
-          <div
-            className={`h-full transition-all duration-300 ${
-              evaluation.overallStatus === 'VERIFIED'
-                ? 'bg-[#16865C]'
-                : evaluation.overallStatus === 'REJECTED'
-                  ? 'bg-[#D94B4B]'
-                  : 'bg-[#3676B8]'
-            }`}
-            style={{ width: `${evaluation.completionPercentage}%` }}
-          />
-        </div>
+        {/* Independent Admin Status Update Control */}
+        {canVerify && (
+          <div className="pt-3 border-t border-[#E2E8F0] space-y-2.5">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#758195]">
+              {tr('Update Verification Status')}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <SelectField
+                label={tr('Status')}
+                value={params.draftStatus}
+                onChange={(e) => params.setDraftStatus(e.target.value as SimpleKycStatus)}
+              >
+                <option value="NOT_SUBMITTED">{tr('Not Submitted')}</option>
+                <option value="PENDING_VERIFICATION">{tr('Pending Verification')}</option>
+                <option value="VERIFIED">{tr('Verified')}</option>
+                <option value="REJECTED">{tr('Rejected')}</option>
+              </SelectField>
+              <InputField
+                label={tr('ID Number (Optional, Auto-Masked)')}
+                value={params.idInput}
+                onChange={(e) => params.setIdInput(e.target.value)}
+                placeholder={params.idPlaceholder}
+              />
+            </div>
 
-        {evaluation.pendingDocuments.length > 0 && (
-          <div className="text-[11px] text-[#758195]">
-            <span className="font-semibold text-[#182230]">Pending / Action Needed: </span>
-            {evaluation.pendingDocuments.map(categoryLabel).join(' · ')}
+            {params.draftStatus === 'REJECTED' && (
+              <InputField
+                label={tr('Rejection Reason (Optional)')}
+                value={params.rejectReason}
+                onChange={(e) => params.setRejectReason(e.target.value)}
+                placeholder={tr('e.g. Blurry copy or name mismatch')}
+              />
+            )}
+
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                loading={params.saving}
+                icon={<ShieldCheck className="w-3.5 h-3.5" />}
+                onClick={() => void handleSaveSimpleStatus(params.key)}
+              >
+                {tr('Update KYC')}
+              </Button>
+            </div>
           </div>
         )}
       </div>
+    );
+  };
 
-      {/* Secure Document Upload Area */}
-      {canManage && (
-        <div className="border border-[#E2E8F0] rounded-lg p-4 bg-white space-y-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div>
-              <h4 className="text-xs font-bold text-[#14243A] uppercase tracking-wider">
-                Upload or Replace KYC Document
-              </h4>
-              <p className="text-[11px] text-[#758195]">
-                Stored in private non-public storage. Accepted: JPG, JPEG, PNG, PDF up to{' '}
-                {(maxFileBytes / (1024 * 1024)).toFixed(1)} MB.
-              </p>
+  return (
+    <div className="space-y-4">
+      {error && <ErrorBanner message={error} />}
+      {successMsg && (
+        <div className="p-3 rounded-lg bg-[#16865C]/10 border border-[#16865C]/25 text-xs text-[#106344] font-medium">
+          {successMsg}
+        </div>
+      )}
+
+      {/* Overall KYC Summary Banner */}
+      <div className="p-3.5 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5">
+          <ShieldCheck className="w-5 h-5 text-[#14243A]" />
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-bold text-[#182230]">{tr('Overall KYC Status')}</span>
+              {kycStatusBadge(evaluation.overallStatus)}
             </div>
+            <p className="text-[11px] text-[#758195] mt-0.5">
+              {evaluation.overallStatus === 'NOT_SUBMITTED'
+                ? tr('Aadhaar/PAN verification has not been submitted.')
+                : tr('Required KYC Documents: Aadhaar Card & PAN Card · Masked numbers & private storage protected.')}
+            </p>
           </div>
+        </div>
+      </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <SelectField
-              label="Document Category"
-              value={selectedDocType}
-              onChange={(e) => setSelectedDocType(e.target.value)}
-            >
-              {activeCategories.map((cat) => {
-                const isReq = evaluation.requiredDocumentCodes.includes(cat.code);
-                return (
-                  <option key={cat.code} value={cat.code}>
-                    {cat.label} {isReq ? '(Required)' : '(Optional)'}
-                  </option>
-                );
-              })}
-            </SelectField>
-            <InputField
-              label="Masked Document Number (Optional)"
-              value={optionalIdNumber}
-              onChange={(e) => setOptionalIdNumber(e.target.value)}
-              placeholder={
-                selectedDocType.startsWith('AADHAAR')
-                  ? '12-digit Aadhaar (auto-masked to XXXX-XXXX-1234)'
-                  : selectedDocType === 'PAN_CARD'
-                    ? '10-char PAN (auto-masked on save)'
-                    : 'Optional reference number (auto-masked)'
-              }
-            />
-          </div>
+      {/* ONLY Aadhaar Card & PAN Card */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {renderKycCard({
+          key: 'AADHAAR',
+          title: tr('Aadhaar Card'),
+          subtitle: tr('Primary Identity & Address Proof'),
+          item: aadhaar,
+          draftStatus: aadhaarDraftStatus,
+          setDraftStatus: setAadhaarDraftStatus,
+          rejectReason: aadhaarRejectReason,
+          setRejectReason: setAadhaarRejectReason,
+          idInput: aadhaarIdInput,
+          setIdInput: setAadhaarIdInput,
+          idPlaceholder: tr('12-digit Aadhaar (auto-masked)'),
+          saving: savingAadhaar,
+          docTypeCode: 'AADHAAR_FRONT',
+        })}
 
-          {/* Drag & Drop Zone */}
+        {renderKycCard({
+          key: 'PAN',
+          title: tr('PAN Card'),
+          subtitle: tr('Permanent Account Number Verification'),
+          item: pan,
+          draftStatus: panDraftStatus,
+          setDraftStatus: setPanDraftStatus,
+          rejectReason: panRejectReason,
+          setRejectReason: setPanRejectReason,
+          idInput: panIdInput,
+          setIdInput: setPanIdInput,
+          idPlaceholder: tr('10-char PAN (auto-masked)'),
+          saving: savingPan,
+          docTypeCode: 'PAN_CARD',
+        })}
+      </div>
+
+      {/* KYC Audit Trail (Collapsible) */}
+      {!compact && auditLogs.length > 0 && (
+        <div className="border border-[#E2E8F0] rounded-lg bg-white overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setShowAudit((s) => !s)}
+            className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-[#14243A] hover:bg-[#F8FAFC] cursor-pointer"
+          >
+            <span className="flex items-center gap-2">
+              <History className="w-4 h-4 text-[#3676B8]" />
+              {tr('KYC Activity Log')} ({auditLogs.length})
+            </span>
+            <span className="text-[#758195]">{showAudit ? tr('Hide') : tr('Show')}</span>
+          </button>
+
+          {showAudit && (
+            <div className="p-4 border-t border-[#E2E8F0] space-y-2 max-h-60 overflow-y-auto text-xs">
+              {auditLogs.map((log) => (
+                <div key={log.id} className="p-2.5 rounded border border-[#E2E8F0] bg-[#F8FAFC]">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[#14243A]">
+                      {log.action.replace(/_/g, ' ')}
+                    </span>
+                    <span className="text-[10px] text-[#758195]">{log.created_at.slice(0, 16)}</span>
+                  </div>
+                  <p className="text-[11px] text-[#475569] mt-0.5">{log.description}</p>
+                  <div className="text-[10px] text-[#758195] mt-0.5">
+                    {tr('Admin:')} {log.admin_name || log.admin_username || 'SYSTEM'}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Upload Document Modal */}
+      <Modal
+        open={Boolean(uploadTarget)}
+        onClose={() => setUploadTarget(null)}
+        title={
+          uploadTarget === 'PAN_CARD'
+            ? tr('Upload PAN Card Document')
+            : tr('Upload Aadhaar Card Document')
+        }
+        subtitle={tr('Files are stored securely in private storage. Never exposed publicly.')}
+        size="md"
+      >
+        <div className="space-y-4">
+          {uploadError && <ErrorBanner message={uploadError} />}
+          <InputField
+            label={
+              uploadTarget === 'PAN_CARD'
+                ? tr('PAN Number (Optional, Auto-Masked)')
+                : tr('Aadhaar Number (Optional, Auto-Masked)')
+            }
+            value={uploadIdNumber}
+            onChange={(e) => setUploadIdNumber(e.target.value)}
+            placeholder={
+              uploadTarget === 'PAN_CARD'
+                ? tr('e.g. ABCDE1234F (stored as ABXXX1234F)')
+                : tr('12 digits (stored as XXXX-XXXX-1234)')
+            }
+          />
+
           <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragActive(true);
-            }}
-            onDragLeave={() => setDragActive(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragActive(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) validateAndQueueFile(f);
-            }}
             onClick={() => fileInputRef.current?.click()}
-            className={`border-2 border-dashed rounded-lg p-5 text-center cursor-pointer transition-colors ${
-              dragActive
-                ? 'border-[#3676B8] bg-[#3676B8]/5'
-                : 'border-[#CBD5E1] hover:border-[#3676B8] bg-[#F8FAFC]'
-            }`}
+            className="border-2 border-dashed border-[#CBD5E1] hover:border-[#3676B8] rounded-lg p-5 text-center cursor-pointer bg-[#F8FAFC]"
           >
             <input
               ref={fileInputRef}
@@ -534,16 +774,16 @@ export function CustomerKycSection({
             />
             <UploadCloud className="w-7 h-7 text-[#3676B8] mx-auto mb-2" />
             {queuedFile ? (
-              <div className="space-y-1">
+              <div>
                 <p className="text-xs font-semibold text-[#182230]">{queuedFile.name}</p>
-                <p className="text-[11px] text-[#16865C]">
-                  {queuedFile.type} · {formatFileSize(queuedFile.size)} — Ready to upload
+                <p className="text-[11px] text-[#16865C] mt-0.5">
+                  {formatFileSize(queuedFile.size)} · {tr('Ready to upload')}
                 </p>
               </div>
             ) : (
               <div>
                 <p className="text-xs font-semibold text-[#182230]">
-                  Drag & drop document here, or <span className="text-[#3676B8] underline">browse files</span>
+                  <span className="text-[#3676B8] underline">{tr('Choose a file')}</span>
                 </p>
                 <p className="text-[11px] text-[#758195] mt-1">
                   JPG, JPEG, PNG, or PDF (Max {(maxFileBytes / (1024 * 1024)).toFixed(1)} MB)
@@ -555,7 +795,7 @@ export function CustomerKycSection({
           {uploadProgress !== null && (
             <div className="space-y-1">
               <div className="flex justify-between text-[11px] text-[#244A73] font-medium">
-                <span>Uploading securely to private storage...</span>
+                <span>{tr('Uploading…')}</span>
                 <span>{uploadProgress}%</span>
               </div>
               <div className="h-1.5 bg-[#E2E8F0] rounded-full overflow-hidden">
@@ -567,285 +807,41 @@ export function CustomerKycSection({
             </div>
           )}
 
-          {uploadError && <ErrorBanner message={uploadError} />}
+          <label className="flex items-start gap-2 text-xs text-[#475569] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={consentChecked}
+              onChange={(e) => setConsentChecked(e.target.checked)}
+              className="mt-0.5 rounded border-[#CBD5E1]"
+            />
+            <span>{tr('The customer agrees to share this document for KYC verification.')}</span>
+          </label>
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-            <label className="flex items-start gap-2 text-xs text-[#475569] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={consentChecked}
-                onChange={(e) => setConsentChecked(e.target.checked)}
-                className="mt-0.5 rounded border-[#CBD5E1]"
-              />
-              <span>
-                Customer consent obtained for identity document collection and KYC verification under applicable rules.
-              </span>
-            </label>
+          <div className="flex justify-end gap-2 pt-2">
+            <Button type="button" variant="secondary" onClick={() => setUploadTarget(null)}>
+              {tr('Cancel')}
+            </Button>
             <Button
-              size="sm"
+              type="button"
               disabled={!queuedFile || uploadProgress !== null}
               loading={uploadProgress !== null}
-              icon={<UploadCloud className="w-3.5 h-3.5" />}
-              onClick={handleUploadSubmit}
+              icon={<UploadCloud className="w-4 h-4" />}
+              onClick={() => void handleUploadSubmit()}
             >
-              {docMap.has(selectedDocType) ? 'Upload Replacement Version' : 'Submit Document'}
+              {tr('Upload Document')}
             </Button>
           </div>
         </div>
-      )}
-
-      {/* Document Cards Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {activeCategories
-          .filter(
-            (cat) =>
-              evaluation.requiredDocumentCodes.includes(cat.code) || docMap.has(cat.code),
-          )
-          .map((cat) => {
-            const doc = docMap.get(cat.code);
-            const isRequired = evaluation.requiredDocumentCodes.includes(cat.code);
-            return (
-              <div
-                key={cat.code}
-                className="border border-[#E2E8F0] rounded-lg p-4 bg-white shadow-card flex flex-col justify-between gap-3"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-bold text-[#182230]">{cat.label}</span>
-                        {isRequired ? (
-                          <Badge tone="navy">Required</Badge>
-                        ) : (
-                          <Badge tone="neutral">Optional</Badge>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-[#758195] mt-0.5">{cat.description}</p>
-                    </div>
-                    {doc ? kycStatusBadge(doc.verification_status) : <Badge>Not Uploaded</Badge>}
-                  </div>
-
-                  {doc ? (
-                    <div className="p-2.5 rounded-md bg-[#F8FAFC] border border-[#E2E8F0] text-[11px] space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-[#182230] truncate flex items-center gap-1.5">
-                          {doc.file_type === 'application/pdf' ? (
-                            <FileText className="w-3.5 h-3.5 text-[#D94B4B] shrink-0" />
-                          ) : (
-                            <ImageIcon className="w-3.5 h-3.5 text-[#3676B8] shrink-0" />
-                          )}
-                          {doc.file_name}
-                        </span>
-                        <Badge tone="info">v{doc.version_number}</Badge>
-                      </div>
-                      <div className="text-[#758195] flex flex-wrap gap-x-3 gap-y-0.5">
-                        <span>{doc.file_type.split('/')[1]?.toUpperCase()} · {formatFileSize(doc.file_size)}</span>
-                        <span>Uploaded: {doc.uploaded_at.slice(0, 16)}</span>
-                        <span>Status: {doc.upload_status}</span>
-                      </div>
-                      {doc.masked_id_number && (
-                        <div className="text-[#14243A] font-medium">
-                          Masked Ref: <span className="font-mono">{doc.masked_id_number}</span>
-                        </div>
-                      )}
-                      {doc.verified_at && (
-                        <div className="text-[#16865C]">
-                          Reviewed by {doc.verified_by_name || 'Admin'} at {doc.verified_at.slice(0, 16)}
-                        </div>
-                      )}
-                      {doc.verification_status === 'REJECTED' && doc.rejection_reason && (
-                        <div className="p-2 rounded bg-[#D94B4B]/10 text-[#B91C1C] font-medium mt-1">
-                          Rejection Reason: {doc.rejection_reason}
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="p-3 rounded-md border border-dashed border-[#CBD5E1] text-[11px] text-[#758195] text-center">
-                      No file submitted yet for {cat.label}.
-                    </div>
-                  )}
-                </div>
-
-                {/* Card Actions */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F1F5F9]">
-                  {doc ? (
-                    <>
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          loading={previewLoading}
-                          icon={<Eye className="w-3.5 h-3.5" />}
-                          onClick={() => handleOpenPreview(doc)}
-                        >
-                          Preview
-                        </Button>
-                        {canManage && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            icon={<RefreshCw className="w-3.5 h-3.5" />}
-                            onClick={() => {
-                              setSelectedDocType(cat.code);
-                              fileInputRef.current?.click();
-                            }}
-                          >
-                            Replace
-                          </Button>
-                        )}
-                        {canManage && doc.verification_status !== 'APPROVED' && (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            title="Remove unapproved document"
-                            onClick={() => setDeleteDocId(doc.id)}
-                          >
-                            <Trash2 className="w-3.5 h-3.5 text-[#D94B4B]" />
-                          </Button>
-                        )}
-                      </div>
-
-                      {canVerify && (
-                        <div className="flex items-center gap-1.5">
-                          {doc.verification_status === 'PENDING' && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={<Clock className="w-3.5 h-3.5 text-[#3676B8]" />}
-                              onClick={() => handleReviewDecision(doc.id, 'UNDER_REVIEW')}
-                            >
-                              Review
-                            </Button>
-                          )}
-                          {doc.verification_status !== 'APPROVED' && (
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              icon={<CheckCircle2 className="w-3.5 h-3.5 text-[#16865C]" />}
-                              onClick={() => handleReviewDecision(doc.id, 'APPROVED')}
-                            >
-                              Approve
-                            </Button>
-                          )}
-                          {doc.verification_status !== 'REJECTED' && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              icon={<XCircle className="w-3.5 h-3.5 text-[#D94B4B]" />}
-                              onClick={() => {
-                                setRejectDocId(doc.id);
-                                setRejectReason('');
-                                setRequestReupload(true);
-                              }}
-                            >
-                              Reject
-                            </Button>
-                          )}
-                        </div>
-                      )}
-                    </>
-                  ) : (
-                    canManage && (
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        icon={<UploadCloud className="w-3.5 h-3.5" />}
-                        onClick={() => {
-                          setSelectedDocType(cat.code);
-                          fileInputRef.current?.click();
-                        }}
-                      >
-                        Select {cat.label}
-                      </Button>
-                    )
-                  )}
-                </div>
-              </div>
-            );
-          })}
-      </div>
-
-      {/* Audit & Version History Toggle */}
-      {!compact && (
-        <div className="border border-[#E2E8F0] rounded-lg bg-white overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setShowAudit((s) => !s)}
-            className="w-full px-4 py-3 flex items-center justify-between text-xs font-semibold text-[#14243A] hover:bg-[#F8FAFC] cursor-pointer"
-          >
-            <span className="flex items-center gap-2">
-              <History className="w-4 h-4 text-[#3676B8]" />
-              Document Version History ({versionHistory.length}) & KYC Audit Trail ({auditLogs.length})
-            </span>
-            <span className="text-[#758195]">{showAudit ? 'Hide' : 'Show'}</span>
-          </button>
-
-          {showAudit && (
-            <div className="p-4 border-t border-[#E2E8F0] grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
-              <div>
-                <h5 className="font-semibold text-[#182230] mb-2">Version History</h5>
-                {versionHistory.length === 0 ? (
-                  <p className="text-[#758195]">No document versions recorded.</p>
-                ) : (
-                  <div className="space-y-2 max-h-64 overflow-y-auto">
-                    {versionHistory.map((v) => (
-                      <div key={v.id} className="p-2.5 rounded border border-[#E2E8F0] bg-[#F8FAFC]">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold">
-                            {categoryLabel(v.document_type)} · v{v.version_number}
-                          </span>
-                          {kycStatusBadge(v.verification_status)}
-                        </div>
-                        <div className="text-[11px] text-[#758195] mt-0.5">
-                          {v.file_name} · {v.upload_status} · {v.uploaded_at.slice(0, 16)}
-                        </div>
-                        {v.rejection_reason && (
-                          <div className="text-[11px] text-[#B91C1C] mt-0.5">
-                            Reason: {v.rejection_reason}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <h5 className="font-semibold text-[#182230] mb-2">KYC Security & Verification Audit Log</h5>
-                {auditLogs.length === 0 ? (
-                  <p className="text-[#758195]">No KYC audit events yet.</p>
-                ) : (
-                  <div className="space-y-2 max-h-64 overflow-y-auto">
-                    {auditLogs.map((log) => (
-                      <div key={log.id} className="p-2.5 rounded border border-[#E2E8F0]">
-                        <div className="flex items-center justify-between">
-                          <span className="font-semibold text-[#14243A]">
-                            {log.action.replace(/_/g, ' ')}
-                          </span>
-                          <span className="text-[10px] text-[#758195]">{log.created_at.slice(0, 16)}</span>
-                        </div>
-                        <p className="text-[11px] text-[#475569] mt-0.5">{log.description}</p>
-                        <div className="text-[10px] text-[#758195] mt-0.5">
-                          Admin: {log.admin_name || log.admin_username || 'SYSTEM'}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+      </Modal>
 
       {/* Secure Document Preview Modal */}
       <Modal
         open={Boolean(previewDoc)}
         onClose={() => setPreviewDoc(null)}
-        title={previewDoc ? `Secure Preview — ${previewDoc.documentLabel}` : ''}
+        title={previewDoc ? `${tr('Preview')} — ${previewDoc.documentLabel}` : ''}
         subtitle={
           previewDoc
-            ? `Private signed URL active until ${new Date(previewDoc.expiresAt).toLocaleTimeString()}`
+            ? `${tr('Link expires at')} ${new Date(previewDoc.expiresAt).toLocaleTimeString()}`
             : undefined
         }
         size="xl"
@@ -857,35 +853,9 @@ export function CustomerKycSection({
                 <span className="font-semibold">{previewDoc.fileName}</span>
                 {kycStatusBadge(previewDoc.verificationStatus)}
                 {previewDoc.maskedIdNumber && (
-                  <Badge tone="navy">Ref: {previewDoc.maskedIdNumber}</Badge>
+                  <Badge tone="navy">{tr('Ref:')} {previewDoc.maskedIdNumber}</Badge>
                 )}
               </div>
-              {canVerify && (
-                <div className="flex items-center gap-2">
-                  {previewDoc.verificationStatus !== 'APPROVED' && (
-                    <Button
-                      size="sm"
-                      loading={reviewing}
-                      icon={<CheckCircle2 className="w-3.5 h-3.5" />}
-                      onClick={() => handleReviewDecision(previewDoc.id, 'APPROVED')}
-                    >
-                      Approve Document
-                    </Button>
-                  )}
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    icon={<XCircle className="w-3.5 h-3.5" />}
-                    onClick={() => {
-                      setRejectDocId(previewDoc.id);
-                      setRejectReason('');
-                      setRequestReupload(true);
-                    }}
-                  >
-                    Reject / Request Re-upload
-                  </Button>
-                </div>
-              )}
             </div>
 
             <div className="border border-[#E2E8F0] rounded-lg bg-[#0F1B2C]/5 min-h-[420px] flex items-center justify-center overflow-hidden">
@@ -907,57 +877,13 @@ export function CustomerKycSection({
         )}
       </Modal>
 
-      {/* Reject & Request Re-upload Modal */}
-      <Modal
-        open={Boolean(rejectDocId)}
-        onClose={() => setRejectDocId(null)}
-        title="Reject Document & Request Re-upload"
-        subtitle="Enter a clear rejection reason for the audit log and customer follow-up."
-        size="sm"
-      >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (rejectDocId) {
-              void handleReviewDecision(rejectDocId, 'REJECTED', rejectReason, requestReupload);
-            }
-          }}
-          className="space-y-3.5"
-        >
-          <InputField
-            label="Rejection Reason"
-            required
-            minLength={5}
-            value={rejectReason}
-            onChange={(e) => setRejectReason(e.target.value)}
-            placeholder="e.g. Blurry image, address unreadable, or mismatched name"
-          />
-          <label className="flex items-center gap-2 text-xs text-[#182230] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={requestReupload}
-              onChange={(e) => setRequestReupload(e.target.checked)}
-            />
-            <span>Flag and request customer document re-upload</span>
-          </label>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button type="button" variant="secondary" onClick={() => setRejectDocId(null)}>
-              Cancel
-            </Button>
-            <Button type="submit" variant="danger" loading={reviewing}>
-              Confirm Rejection
-            </Button>
-          </div>
-        </form>
-      </Modal>
-
       <ConfirmDialog
         open={Boolean(deleteDocId)}
         onClose={() => setDeleteDocId(null)}
         onConfirm={handleDeleteDocument}
-        title="Remove Unsubmitted / Unapproved Document"
-        message="Are you sure you want to remove this pending document? Approved KYC documents cannot be removed."
-        confirmLabel="Remove Document"
+        title={tr('Remove document?')}
+        message={tr('This removes the pending file. Approved documents stay on record.')}
+        confirmLabel={tr('Remove Document')}
         tone="danger"
         loading={deleting}
       />

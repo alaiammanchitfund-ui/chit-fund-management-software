@@ -1,11 +1,12 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
+import * as clock from '../shared/businessDate';
 import type { Server } from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, vi, describe, expect, it } from 'vitest';
+import {
+  assertIsolatedTestDatabase,
+  resetSyntheticTestData,
+  shutdownTestDbPool,
+} from './helpers/pgTestHelper';
 
-const tempDbPath = path.join(os.tmpdir(), `chitflow-test-${Date.now()}.db`);
-process.env.SQLITE_DB_PATH = tempDbPath;
 process.env.NODE_ENV = 'test';
 
 let server: Server;
@@ -32,6 +33,9 @@ async function req(
 }
 
 beforeAll(async () => {
+  assertIsolatedTestDatabase();
+  await resetSyntheticTestData();
+  vi.spyOn(clock, 'businessNow').mockReturnValue({ date: '2026-12-14', time: '09:30' });
   const mod = await import('../server/index');
   server = mod.app.listen(0);
   const addr = server.address() as { port: number };
@@ -39,10 +43,10 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  vi.restoreAllMocks();
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  const dbMod = await import('../server/db/database');
-  dbMod.db.close();
-  if (fs.existsSync(tempDbPath)) fs.unlinkSync(tempDbPath);
+  await resetSyntheticTestData();
+  await shutdownTestDbPool();
 });
 
 describe('End-to-End API, Security, Financial & Workflow Verification', () => {
@@ -240,6 +244,47 @@ describe('End-to-End API, Security, Financial & Workflow Verification', () => {
     expect(payRest.status).toBe(201);
     expect(payRest.body.receipt.remaining_outstanding_paise).toBe(104_120 * 100);
 
+    const bill = await req('/api/payments/bills/FIXED/' + detail.body.dues[6].id, { cookie: superCookie });
+    expect(bill.status).toBe(200);
+    expect(bill.body.company.company_name).toBe('ALAIAMMAN CHIT FUND');
+    expect(bill.body.receipt).toMatchObject({
+      payment_status: 'UNPAID', remaining_months: 13, amount_paise: detail.body.dues[6].installment_paise,
+      issued_date: detail.body.dues[6].due_date.slice(0, 7) + '-01',
+    });
+    expect(bill.body.history[2]).toMatchObject({ month_number: 2, payment_status: 'UNPAID', amount_paise: detail.body.dues[1].installment_paise });
+    expect((await req('/api/payments/bills/FIXED/' + detail.body.dues[0].id, {cookie:superCookie})).status).toBe(404);
+    const month7 = await req('/api/payments', {
+      method: 'POST', cookie: adminCookie,
+      body: JSON.stringify({chitCategory:'FIXED',dueId:detail.body.dues[6].id,amountPaise:10000,
+        paymentMethod:'CASH',paymentDate:'2027-01-05'}),
+    });
+    expect(month7.status).toBe(201);
+    const receiptView = await req('/api/payments/receipts/' + month7.body.receipt.id, {cookie:superCookie});
+    expect(receiptView.body.history.map((h: {month_number:number})=>h.month_number)).toEqual([1,1,2,3,4,5,6,7,7]);
+    expect(receiptView.body.history[0].receipt_number).toBe(payPart.body.receipt.receipt_number);
+    expect(receiptView.body.history[1].amount_paise).toBe(300000);
+    expect(receiptView.body.history.at(-1)).toMatchObject({
+      month_number: 7, payment_status: 'UNPAID', amount_paise: detail.body.dues[6].installment_paise - 10000,
+    });
+    const earlier = await req('/api/payments/receipts/' + payRest.body.receipt.id, {cookie:superCookie});
+    expect(earlier.body.history).toHaveLength(2);
+
+    const reversal = await req('/api/payments/' + month7.body.receipt.payment_id + '/reverse', {
+      method:'POST',cookie:superCookie,body:JSON.stringify({reason:'Incorrect payment entry'}),
+    });
+    expect(reversal.status).toBe(200);
+    const reversed = await req('/api/payments/receipts/' + month7.body.receipt.id, {cookie:superCookie});
+    expect(reversed.body.history.at(-2).payment_status).toBe('REVERSED');
+    expect(reversed.body.history.at(-1).amount_paise).toBe(detail.body.dues[6].installment_paise);
+
+    const tryPayout = (payoutDate: string) => req('/api/fixed-chit/memberships/' + reg1.body.membership.id + '/payout', {
+      method: 'POST', cookie: superCookie, body: JSON.stringify({ payoutDate, paymentMethod: 'CASH' }),
+    });
+    expect((await tryPayout('2026-07-05')).status).toBe(400);
+    expect((await tryPayout('2027-01-05')).status).toBe(400);
+    vi.spyOn(clock, 'businessNow').mockReturnValue({ date: '2027-01-05', time: '09:30' });
+    expect((await tryPayout('2026-12-31')).status).toBe(400);
+    expect((await tryPayout('2027-01-06')).status).toBe(400);
     // 6. Disburse Fixed Payout & prevent duplicate payout
     const payout1 = await req(`/api/fixed-chit/memberships/${reg1.body.membership.id}/payout`, {
       method: 'POST',
@@ -298,7 +343,21 @@ describe('End-to-End API, Security, Financial & Workflow Verification', () => {
     });
     expect(mem.status).toBe(201);
 
-    // Finalize Month 1 with ₹50,000 bid
+    for (let i = 2; i <= 6; i++) {
+      const customer = await post('customers', {
+        fullName: 'Auction Customer ' + i, mobile: '990077880' + i, address: '10 MG Road',
+        registrationDate: '2026-07-01', status: 'ACTIVE',
+      });
+      expect(customer.status).toBe(201);
+      const enrollment = await post('bid-chit/groups/' + groupId + '/members', {
+        customerId: customer.body.customer.id, joinedDate: '2026-09-01',
+      });
+      expect(enrollment.status).toBe(201);
+    }
+    const preview = await post('bid-chit/auctions/preview', {
+      bidGroupId: groupId, monthNumber: 1, bidAmountPaise: 50_000 * 100,
+    });
+    expect(preview.body.calculation).toMatchObject({ memberCount: 6, individualDividendPaise: 683333 });
     const m1 = await req('/api/bid-chit/auctions/finalize', {
       method: 'POST',
       cookie: superCookie,
@@ -308,10 +367,12 @@ describe('End-to-End API, Security, Financial & Workflow Verification', () => {
         auctionDate: '2026-09-05',
         winnerMemberId: mem.body.member.id,
         bidAmountPaise: 50_000 * 100,
+        expectedMemberCount: 6,
       }),
     });
     expect(m1.status).toBe(200);
-    expect(m1.body.calculation.installmentPaise).toBe(17_950 * 100);
+    expect(m1.body.calculation).toEqual(preview.body.calculation);
+    expect(m1.body.calculation.installmentPaise).toBe(1316667);
     expect(m1.body.calculation.payoutPaise).toBe(250_000 * 100);
 
     // Finalize Month 2 (Reserved -> full ₹20,000 installment)
@@ -332,5 +393,90 @@ describe('End-to-End API, Security, Financial & Workflow Verification', () => {
     const logs = await req('/api/admin/audit-logs', { cookie: superCookie });
     expect(logs.status).toBe(200);
     expect(logs.body.logs.length).toBeGreaterThan(5);
+  });
+  const post = (path: string, data: object) => req('/api/' + path, {
+    cookie: superCookie, method: 'POST', body: JSON.stringify(data),
+  });
+  const get = async (path: string) => (await req('/api/' + path, { cookie: superCookie })).body;
+
+  async function createGroup(code: string) {
+    const schemes = (await get('bid-chit/schemes')).schemes;
+    const schemeId = schemes.find((s: { scheme_code: string }) => s.scheme_code === code).id;
+    const startDate = '2026-12-01';
+    const group = await post('bid-chit/groups', { groupName: 'Acceptance ' + code, schemeId, memberCount: 20, startDate });
+    expect(group.status).toBe(201);
+    const bidGroupId = group.body.group.id;
+    const customerId = (await get('customers')).customers[0].id;
+    const member = await post('bid-chit/groups/' + bidGroupId + '/members', { customerId, joinedDate: startDate });
+    expect(member.status).toBe(201);
+    return { bidGroupId, customerId, winnerMemberId: member.body.member.id };
+  }
+
+  it('schedules, reschedules and locks a live auction without prematurely creating dues', async () => {
+    vi.spyOn(clock, 'businessNow').mockReturnValue({ date: '2027-01-05', time: '09:30' });
+    const { bidGroupId, winnerMemberId } = await createGroup('BID_4L');
+    const month = { bidGroupId, monthNumber: 1 };
+    const schedule = { ...month, auctionDate: '2027-01-06', auctionTime: '18:00' };
+    const result = { ...month, winnerMemberId, bidAmountPaise: 2000000 };
+    const count = (await get('payments/dues/open')).dues.length;
+    expect((await post('bid-chit/auctions/schedule', { ...schedule, monthNumber: 2 })).status).toBe(400);
+    expect((await post('bid-chit/auctions/schedule', { ...schedule, auctionDate: '2027-01-04' })).status).toBe(400);
+    expect((await post('bid-chit/auctions/schedule', schedule)).status).toBe(200);
+    expect((await get('payments/dues/open')).dues).toHaveLength(count);
+    expect((await get('bid-chit/auctions/calendar')).auctions).toContainEqual(expect.objectContaining({
+      bid_group_id: bidGroupId, auction_date: '2027-01-06', auction_time: '18:00', status: 'PENDING',
+    }));
+    expect((await post('bid-chit/auctions/finalize', result)).status).toBe(400);
+    expect((await post('bid-chit/auctions/schedule', { ...schedule, auctionDate: '2027-01-05' })).status).toBe(200);
+    expect((await post('bid-chit/auctions/finalize', result)).status).toBe(400);
+    vi.spyOn(clock, 'businessNow').mockReturnValue({ date: '2027-01-05', time: '18:00' });
+    expect((await post('bid-chit/months/process', result)).status).toBe(400);
+    const closed = await post('bid-chit/auctions/finalize', result);
+    expect(closed.body.bidMonth).toMatchObject({ status: 'FINALIZED', auction_date: '2027-01-05', installment_paise: 1700000 });
+    expect((await post('bid-chit/auctions/schedule', schedule)).status).toBe(409);
+    expect((await post('bid-chit/auctions/finalize', result)).status).toBe(409);
+  });
+
+  it('processes standard and company months without auctions and reconciles partial and full payments', async () => {
+    const { bidGroupId, customerId } = await createGroup('BID_1L');
+    const month = { bidGroupId, monthNumber: 1 };
+    expect((await post('bid-chit/auctions/schedule', { ...month, auctionDate: '2027-03-01' })).status).toBe(400);
+    expect((await post('bid-chit/months/process', { ...month, bidAmountPaise: 3200000 })).status).toBe(400);
+    const one = await post('bid-chit/months/process', month);
+    expect(one.body.bidMonth).toMatchObject({ auction_date: null, applied_bid_paise: 3000000, installment_paise: 865000 });
+    const before = (await get('dashboard/summary')).metrics;
+    const last = await post('bid-chit/months/process', { bidGroupId, monthNumber: 10 });
+    expect(last.body.bidMonth).toMatchObject({ auction_date: null, installment_paise: 1000000, commission_paise: 0, applied_bid_paise: 0 });
+    const due = (await get('payments/dues/open')).dues.find((r: {month_number: number; chit_category: string}) =>
+      r.chit_category === 'BID' && r.month_number === 10);
+    expect(due.status).toBe('COMPANY_RESERVED');
+    for (const remaining of [1000000, 600000, 0]) {
+      if (remaining < 1000000) {
+        const payment = await post('payments', { chitCategory: 'BID', dueId: due.due_id,
+          amountPaise: remaining ? 400000 : 600000, paymentMethod: 'CASH', paymentStatus: 'COMPLETED',
+          paymentDate: '2027-01-05', idempotencyKey: 'ACCEPTANCE-PAY-' + remaining });
+        expect(payment.status).toBe(201);
+        const detail = await get('payments/receipts/' + payment.body.receipt.id);
+        expect(detail.history).toHaveLength(11);
+        expect(detail.receipt.remaining_months).toBe(0);
+        if (remaining) expect(detail.history.at(-1)).toMatchObject({ payment_status: 'UNPAID', amount_paise: remaining });
+        expect(detail.history.at(remaining ? -2 : -1).receipt_number).toBe(payment.body.receipt.receipt_number);
+      }
+      const group = await get('bid-chit/groups/' + bidGroupId);
+      expect(group.members[0]).toMatchObject({
+        payment_status: remaining === 1000000 ? 'UNPAID' : 'PARTIALLY_PAID',
+        outstanding_paise: 865000 + remaining,
+      });
+      const metrics = (await get('dashboard/summary')).metrics;
+      const report = await get('reports?type=OUTSTANDING_DUES');
+      const profile = await get('customers/' + customerId);
+      const open = (await get('payments/dues/open')).dues;
+      const total = (rows: { balance_paise: number }[]) => rows.reduce((sum, row) => sum + row.balance_paise, 0);
+      expect(metrics.totalOutstandingPaise).toBe(before.totalOutstandingPaise + remaining);
+      expect(metrics.pendingPaymentsCount).toBe(open.length);
+      expect(report.summary.totalOutstandingPaise).toBe(total(open));
+      expect(metrics.totalOutstandingPaise).toBe(total(open));
+      expect(total(profile.outstandingDues)).toBe(total(open.filter((r: {customer_id: number}) => r.customer_id === customerId)));
+    }
   });
 });

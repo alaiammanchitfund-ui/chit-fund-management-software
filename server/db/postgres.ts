@@ -1,0 +1,384 @@
+import { Pool, types, type PoolClient, type QueryResultRow } from 'pg';
+import { EXPECTED_SUPABASE_PROJECT_REF } from './supabaseClient';
+
+if (typeof window !== 'undefined') {
+  throw new Error('server/db/postgres.ts must never be imported in browser/frontend code.');
+}
+
+// Configure deterministic PostgreSQL wire-type parsers so numeric sums, IDs,
+// calendar DATEs, and timestamps preserve exact compatibility across Node & React.
+let typeParsersConfigured = false;
+function configurePgTypeParsers(): void {
+  if (typeParsersConfigured) return;
+  typeParsersConfigured = true;
+
+  // OID 20: int8 / BIGINT (IDs, integer paise amounts, COUNT(*))
+  types.setTypeParser(20, (val: string) => {
+    const parsed = Number(val);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new Error(`PostgreSQL BIGINT value exceeds JS safe integer range: ${val}`);
+    }
+    return parsed;
+  });
+
+  // OID 1700: NUMERIC (e.g. SUM(BIGINT) aggregate results)
+  types.setTypeParser(1700, (val: string) => {
+    const parsed = Number(val);
+    if (!Number.isFinite(parsed)) {
+      throw new Error(`PostgreSQL NUMERIC value could not be converted cleanly: ${val}`);
+    }
+    return parsed;
+  });
+
+  // OID 1082: DATE -> preserve exact YYYY-MM-DD calendar string without timezone shift
+  types.setTypeParser(1082, (val: string) => val);
+
+  // OID 1114 / 1184: TIMESTAMP / TIMESTAMPTZ -> consistent ISO-8601 UTC string
+  types.setTypeParser(1114, (val: string) => new Date(`${val.replace(' ', 'T')}Z`).toISOString());
+  types.setTypeParser(1184, (val: string) => new Date(val).toISOString());
+}
+
+configurePgTypeParsers();
+
+let cachedPool: Pool | null = null;
+let cachedPoolKey: string | null = null;
+let initPromise: Promise<void> | null = null;
+let initKey: string | null = null;
+
+export function isTestRuntime(): boolean {
+  return process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+}
+
+export function validateDatabaseUrl(rawUrl: string, options: { requireIsolatedTestTarget?: boolean } = {}): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('Invalid PostgreSQL connection string format.');
+  }
+  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
+    throw new Error('PostgreSQL connection URL must use postgres:// or postgresql://.');
+  }
+  const dbName = parsed.pathname.replace(/^\/+/, '');
+  if (!dbName) {
+    throw new Error('PostgreSQL connection URL must specify a database name.');
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const user = decodeURIComponent(parsed.username || '').toLowerCase();
+
+  if (options.requireIsolatedTestTarget) {
+    const prodUrl = process.env.DATABASE_URL?.trim();
+    if (prodUrl && rawUrl.trim() === prodUrl) {
+      throw new Error('Security violation: TEST_DATABASE_URL must never match production DATABASE_URL.');
+    }
+    if (
+      host.includes('supabase.co') ||
+      host.includes('supabase.com') ||
+      host.includes(EXPECTED_SUPABASE_PROJECT_REF) ||
+      user.includes(EXPECTED_SUPABASE_PROJECT_REF) ||
+      host.includes('vilvah') ||
+      dbName.toLowerCase().includes('vilvah')
+    ) {
+      throw new Error(
+        'Security violation: Test runtime refused connection targeting Supabase/production/external host.',
+      );
+    }
+    if (host !== '127.0.0.1' && host !== 'localhost') {
+      throw new Error(
+        `Security violation: Isolated test database must bind strictly to 127.0.0.1 or localhost (got "${host}").`,
+      );
+    }
+    return parsed;
+  }
+
+  // Runtime mode: fail closed if a Supabase project ref is present and does not match dxbthtswkzqzekgwyyqx.
+  const hostRefMatch = host.match(/^(?:db\.)?([a-z]{20})\.supabase\.co$/);
+  const userRefMatch = user.match(/^postgres\.([a-z]{20})$/);
+  const detectedRef = hostRefMatch?.[1] || userRefMatch?.[1] || null;
+  if (detectedRef && detectedRef !== EXPECTED_SUPABASE_PROJECT_REF) {
+    throw new Error(
+      `DATABASE_URL targets project "${detectedRef}" instead of "${EXPECTED_SUPABASE_PROJECT_REF}". Refusing cross-project connection.`,
+    );
+  }
+  if (host.includes('vilvah') || dbName.toLowerCase().includes('vilvah')) {
+    throw new Error('Security violation: Refusing connection to unrelated project database.');
+  }
+  return parsed;
+}
+
+export function resolveActiveDatabaseUrl(): { rawUrl: string; parsed: URL; mode: 'test' | 'runtime' } {
+  const testMode = isTestRuntime();
+  if (testMode) {
+    const rawTestUrl = process.env.TEST_DATABASE_URL?.trim();
+    if (!rawTestUrl) {
+      throw new Error(
+        'Missing TEST_DATABASE_URL in test runtime. Refusing to fall back to production DATABASE_URL.',
+      );
+    }
+    const parsed = validateDatabaseUrl(rawTestUrl, { requireIsolatedTestTarget: true });
+    return { rawUrl: rawTestUrl, parsed, mode: 'test' };
+  }
+
+  const rawUrl = process.env.DATABASE_URL?.trim();
+  if (!rawUrl) {
+    throw new Error('Missing server environment variable DATABASE_URL.');
+  }
+  const parsed = validateDatabaseUrl(rawUrl, { requireIsolatedTestTarget: false });
+  return { rawUrl, parsed, mode: 'runtime' };
+}
+
+export function getPgTargetInfo(): {
+  mode: 'test' | 'runtime';
+  host: string;
+  port: number;
+  database: string;
+  isLocal: boolean;
+} {
+  const { parsed, mode } = resolveActiveDatabaseUrl();
+  const host = parsed.hostname.toLowerCase();
+  return {
+    mode,
+    host,
+    port: parsed.port ? Number(parsed.port) : 5432,
+    database: parsed.pathname.replace(/^\/+/, ''),
+    isLocal: host === 'localhost' || host === '127.0.0.1',
+  };
+}
+
+export function getPgPool(): Pool {
+  const { rawUrl, parsed, mode } = resolveActiveDatabaseUrl();
+  const activeKey = `${mode}:${rawUrl}`;
+  if (cachedPool && cachedPoolKey === activeKey) return cachedPool;
+
+  if (cachedPool && cachedPoolKey !== activeKey) {
+    void cachedPool.end().catch(() => {});
+    cachedPool = null;
+    initPromise = null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isLocal = host === 'localhost' || host === '127.0.0.1';
+
+  cachedPool = new Pool({
+    connectionString: rawUrl,
+    max: mode === 'test' ? 6 : process.env.VERCEL ? 5 : 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 10_000,
+    statement_timeout: 30_000,
+    query_timeout: 30_000,
+    ssl: isLocal ? false : { rejectUnauthorized: false },
+  });
+  cachedPoolKey = activeKey;
+
+  cachedPool.on('error', (err) => {
+    console.error('Unexpected PostgreSQL pool error:', err.message);
+  });
+
+  return cachedPool;
+}
+
+export async function pgQuery<T extends QueryResultRow = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = [],
+  client?: PoolClient,
+): Promise<T[]> {
+  const executor = client ?? getPgPool();
+  const result = await executor.query<T>(sql, params);
+  return result.rows;
+}
+
+export async function pgQueryOne<T extends QueryResultRow = Record<string, unknown>>(
+  sql: string,
+  params: unknown[] = [],
+  client?: PoolClient,
+): Promise<T | undefined> {
+  const rows = await pgQuery<T>(sql, params, client);
+  return rows[0];
+}
+
+export async function pgExecute(
+  sql: string,
+  params: unknown[] = [],
+  client?: PoolClient,
+): Promise<{ rowCount: number }> {
+  const executor = client ?? getPgPool();
+  const result = await executor.query(sql, params);
+  return { rowCount: result.rowCount ?? 0 };
+}
+
+export async function runPgTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await getPgPool().connect();
+  try {
+    await client.query('BEGIN');
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Preserve original transaction error
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function nextPgSequenceId(
+  tableName: string,
+  columnName = 'id',
+  client?: PoolClient,
+): Promise<number> {
+  const row = await pgQueryOne<{ next_id: number }>(
+    `SELECT nextval(pg_get_serial_sequence($1, $2)) AS next_id`,
+    [tableName, columnName],
+    client,
+  );
+  if (!row || typeof row.next_id !== 'number') {
+    throw new Error(`Unable to allocate next sequence value for ${tableName}.${columnName}`);
+  }
+  return row.next_id;
+}
+
+export function toJsonString(value: unknown, fallback = '[]'): string {
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return fallback;
+  return JSON.stringify(value);
+}
+
+export function parseJsonValue<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  return value as T;
+}
+
+export async function ensurePgInitialized(): Promise<void> {
+  const { rawUrl, mode } = resolveActiveDatabaseUrl();
+  const activeKey = `${mode}:${rawUrl}`;
+  if (initPromise && initKey === activeKey) {
+    return initPromise;
+  }
+
+  initKey = activeKey;
+  initPromise = (async () => {
+    const check = await pgQueryOne<{
+      ok: number;
+      user_roles_count: number;
+      settings_count: number;
+    }>(`
+      SELECT
+        1 AS ok,
+        (SELECT COUNT(*) FROM user_roles) AS user_roles_count,
+        (SELECT COUNT(*) FROM company_settings) AS settings_count
+    `);
+    if (!check || check.ok !== 1) {
+      throw new Error('PostgreSQL startup health check failed.');
+    }
+    if (check.user_roles_count < 2 || check.settings_count < 1) {
+      throw new Error(
+        'PostgreSQL schema appears unseeded (missing user_roles or company_settings). Apply migrations 001–005 first.',
+      );
+    }
+  })().catch((err) => {
+    initPromise = null;
+    initKey = null;
+    throw err;
+  });
+
+  return initPromise;
+}
+
+export async function resetPgStateForTests(): Promise<void> {
+  if (!isTestRuntime()) {
+    throw new Error('resetPgStateForTests() is strictly prohibited outside test runtime.');
+  }
+  initPromise = null;
+  initKey = null;
+  await closePgPool();
+}
+
+export async function verifyPostgresConnection(): Promise<{
+  ok: boolean;
+  database: string;
+  currentUser: string;
+  postgresVersion: string;
+  connectionTime: string;
+  publicTableCount: number;
+  rlsTablesCount: number;
+  appliedMigrations: Array<{ version: string; name: string }>;
+  fixedSeriesCount: number;
+  fixedScheduleCount: number;
+  bidSchemeCount: number;
+  bidStandardScheduleCount: number;
+  kycCategoriesCount: number;
+  companySettingsCount: number;
+  userRolesCount: number;
+}> {
+  const meta = await pgQueryOne<{
+    db_name: string;
+    db_user: string;
+    pg_ver: string;
+    conn_time: string;
+  }>(
+    `SELECT current_database() AS db_name, current_user AS db_user, version() AS pg_ver, current_timestamp::text AS conn_time`,
+  );
+  const counts = await pgQueryOne<{
+    public_tables: number;
+    rls_tables: number;
+    fixed_series: number;
+    fixed_schedule: number;
+    bid_scheme: number;
+    bid_std_schedule: number;
+    kyc_categories: number;
+    company_settings: number;
+    user_roles: number;
+  }>(`
+    SELECT
+      (SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public') AS public_tables,
+      (SELECT COUNT(*) FROM pg_tables WHERE schemaname = 'public' AND rowsecurity = TRUE) AS rls_tables,
+      (SELECT COUNT(*) FROM fixed_series) AS fixed_series,
+      (SELECT COUNT(*) FROM fixed_schedule) AS fixed_schedule,
+      (SELECT COUNT(*) FROM bid_scheme) AS bid_scheme,
+      (SELECT COUNT(*) FROM bid_standard_schedule) AS bid_std_schedule,
+      (SELECT COUNT(*) FROM kyc_document_categories) AS kyc_categories,
+      (SELECT COUNT(*) FROM company_settings) AS company_settings,
+      (SELECT COUNT(*) FROM user_roles) AS user_roles
+  `);
+  const appliedMigrations = await pgQuery<{ version: string; name: string }>(
+    `SELECT version, name FROM supabase_migrations.schema_migrations ORDER BY version`,
+  );
+
+  return {
+    ok: true,
+    database: meta?.db_name || '',
+    currentUser: meta?.db_user || '',
+    postgresVersion: meta?.pg_ver || '',
+    connectionTime: meta?.conn_time || '',
+    publicTableCount: Number(counts?.public_tables || 0),
+    rlsTablesCount: Number(counts?.rls_tables || 0),
+    appliedMigrations,
+    fixedSeriesCount: Number(counts?.fixed_series || 0),
+    fixedScheduleCount: Number(counts?.fixed_schedule || 0),
+    bidSchemeCount: Number(counts?.bid_scheme || 0),
+    bidStandardScheduleCount: Number(counts?.bid_std_schedule || 0),
+    kycCategoriesCount: Number(counts?.kyc_categories || 0),
+    companySettingsCount: Number(counts?.company_settings || 0),
+    userRolesCount: Number(counts?.user_roles || 0),
+  };
+}
+
+export async function closePgPool(): Promise<void> {
+  if (cachedPool) {
+    await cachedPool.end();
+    cachedPool = null;
+    cachedPoolKey = null;
+  }
+}

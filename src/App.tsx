@@ -1,28 +1,27 @@
+import { useLanguage } from '@/lib/language';
+import { t as tr } from '@/lib/language';
 import React, { useState } from 'react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { AppShell, type NavRoute } from '@/components/layout/AppShell';
 import { LoadingState } from '@/components/ui/Primitives';
-import { AuthPage } from '@/pages/AuthPage';
+import { AuthPage, ChangePasswordGate } from '@/pages/AuthPage';
 import { DashboardPage } from '@/pages/DashboardPage';
 import { CustomersPage } from '@/pages/CustomersPage';
 import { FixedChitPage } from '@/pages/FixedChitPage';
 import { BidChitPage } from '@/pages/BidChitPage';
-import { PaymentsPage, ReceiptsPage } from '@/pages/PaymentsAndReceiptsPage';
-import { ReportsPage } from '@/pages/ReportsPage';
-import { NotificationsPage, SettingsPage, UsersPage } from '@/pages/AdminPages';
+import { SettingsPage, UsersPage } from '@/pages/AdminPages';
 
 function MainApp() {
   const { user, loading } = useAuth();
   const [route, setRoute] = useState<NavRoute>('dashboard');
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(null);
   const [customerInitialTab, setCustomerInitialTab] = useState<'overview' | 'kyc'>('overview');
-  const [selectedReceiptId, setSelectedReceiptId] = useState<number | null>(null);
   const [hasDemoData, setHasDemoData] = useState(false);
 
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[#F4F6F9]">
-        <LoadingState label="Verifying secure session..." />
+        <LoadingState label={tr("Verifying secure session...")} />
       </div>
     );
   }
@@ -31,13 +30,16 @@ function MainApp() {
     return <AuthPage />;
   }
 
+  if (user.mustChangePassword) {
+    return <ChangePasswordGate />;
+  }
+
   const navigate = (next: NavRoute) => {
     setRoute(next);
     if (next !== 'customers') {
       setSelectedCustomerId(null);
       setCustomerInitialTab('overview');
     }
-    if (next !== 'receipts') setSelectedReceiptId(null);
   };
 
   return (
@@ -70,22 +72,11 @@ function MainApp() {
             setCustomerInitialTab('overview');
           }}
           onNavigateToFixed={() => navigate('fixed-chit')}
+          onNavigateToBid={() => navigate('bid-chit')}
         />
       )}
       {route === 'fixed-chit' && <FixedChitPage />}
       {route === 'bid-chit' && <BidChitPage defaultFocus="groups" />}
-      {route === 'auctions' && <BidChitPage defaultFocus="auctions" />}
-      {route === 'payments' && (
-        <PaymentsPage
-          onViewReceipt={(receiptId) => {
-            setSelectedReceiptId(receiptId);
-            setRoute('receipts');
-          }}
-        />
-      )}
-      {route === 'receipts' && <ReceiptsPage initialReceiptId={selectedReceiptId} />}
-      {route === 'reports' && <ReportsPage />}
-      {route === 'notifications' && <NotificationsPage />}
       {route === 'users' && <UsersPage />}
       {route === 'settings' && <SettingsPage onDemoStateChange={setHasDemoData} />}
     </AppShell>
@@ -93,6 +84,7 @@ function MainApp() {
 }
 
 export default function App() {
+  useLanguage();
   return (
     <AuthProvider>
       <MainApp />

@@ -1,3 +1,4 @@
+import { t as tr } from '@/lib/language';
 import React, { useCallback, useEffect, useState } from 'react';
 import { Download, Filter, Printer } from 'lucide-react';
 import { api } from '@/lib/api';
@@ -13,16 +14,16 @@ import { formatINR } from '@shared/money';
 import { downloadCsv, downloadReportPdf } from '@/lib/pdfGenerator';
 
 const REPORT_TYPES = [
-  { id: 'DAILY_COLLECTION', label: '1. Daily Collection Report' },
-  { id: 'MONTHLY_COLLECTION', label: '2. Monthly Collection Report' },
-  { id: 'YEARLY_COLLECTION', label: '3. Yearly Collection Report' },
-  { id: 'CUSTOMER_PAYMENT', label: '4. Customer Payment Report' },
-  { id: 'FIXED_CHIT', label: '5. Fixed Chit Report' },
-  { id: 'BID_CHIT', label: '6. Bid Chit Report' },
-  { id: 'AUCTION_REPORT', label: '7. Auction Report' },
-  { id: 'OUTSTANDING_DUES', label: '8. Outstanding Dues Report' },
-  { id: 'PAYOUT_REPORT', label: '9. Payout Report' },
-  { id: 'COMMISSION_REPORT', label: '10. Commission Report' },
+  { id: 'DAILY_COLLECTION', get label() { return tr("1. Daily Collection Report"); } },
+  { id: 'MONTHLY_COLLECTION', get label() { return tr("2. Monthly Collection Report"); } },
+  { id: 'YEARLY_COLLECTION', get label() { return tr("3. Yearly Collection Report"); } },
+  { id: 'CUSTOMER_PAYMENT', get label() { return tr("4. Customer Payment Report"); } },
+  { id: 'FIXED_CHIT', get label() { return tr("5. Fixed Chit Report"); } },
+  { id: 'BID_CHIT', get label() { return tr("6. Bid Chit Report"); } },
+  { id: 'AUCTION_REPORT', get label() { return tr("7. Auction Report"); } },
+  { id: 'OUTSTANDING_DUES', get label() { return tr("8. Outstanding Dues Report"); } },
+  { id: 'PAYOUT_REPORT', get label() { return tr("9. Payout Report"); } },
+  { id: 'COMMISSION_REPORT', get label() { return tr("10. Commission Report"); } },
 ];
 
 interface ReportApiResponse {
@@ -74,7 +75,7 @@ export function ReportsPage() {
       const res = await api.get<ReportApiResponse>(`/api/reports?${qs.toString()}`);
       setData(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to generate report');
+      setError(err instanceof Error ? err.message : tr("Failed to generate report"));
     } finally {
       setLoading(false);
     }
@@ -100,16 +101,16 @@ export function ReportsPage() {
     if (key.endsWith('_paise') && typeof val === 'number') {
       return formatINR(val);
     }
-    if (key === 'is_reserved') return val ? 'Reserved' : 'Auction';
-    return String(val);
+    if (key === 'is_reserved') return val ? tr("Reserved") : tr("Auction");
+    return /status|method|category/.test(key) ? tr(String(val)) : String(val);
   };
 
   const columns = data && data.rows.length > 0 ? Object.keys(data.rows[0]) : [];
-  const prettyHeader = (key: string) =>
+  const prettyHeader = (key: string) => tr(
     key
-      .replace(/_paise$/, '')
+      .replace(/_?paise$/i, '').replace(/([a-z])([A-Z])/g, '$1 $2')
       .replace(/_/g, ' ')
-      .replace(/\b\w/g, (c) => c.toUpperCase());
+      .replace(/\b\w/g, (c) => c.toUpperCase()));
 
   const summaryItems = data
     ? Object.entries(data.summary).map(([k, v]) => ({
@@ -119,14 +120,14 @@ export function ReportsPage() {
     : [];
 
   const filterSummaryText = [
-    specificDate && `Date=${specificDate}`,
-    dateFrom && `From=${dateFrom}`,
-    dateTo && `To=${dateTo}`,
-    month && `Month=${month}`,
-    year && `Year=${year}`,
-    chitCategory !== 'ALL' && `Type=${chitCategory}`,
-    seriesCode !== 'ALL' && `Series=${seriesCode}`,
-    paymentStatus !== 'ALL' && `Status=${paymentStatus}`,
+    specificDate && `${tr('Date')}=${specificDate}`,
+    dateFrom && `${tr('From')}=${dateFrom}`,
+    dateTo && `${tr('To')}=${dateTo}`,
+    month && `${tr('Month')}=${month}`,
+    year && `${tr('Year')}=${year}`,
+    chitCategory !== 'ALL' && `${tr('Type')}=${chitCategory}`,
+    seriesCode !== 'ALL' && `${tr('Series')}=${seriesCode}`,
+    paymentStatus !== 'ALL' && `${tr('Status')}=${paymentStatus}`,
   ]
     .filter(Boolean)
     .join(' | ');
@@ -138,7 +139,7 @@ export function ReportsPage() {
       title,
       companyName: data.company?.company_name || 'ChitFlow Financial Services',
       companyAddress: data.company?.address || '',
-      filterSummary: filterSummaryText || 'All Records',
+      filterSummary: filterSummaryText || tr("All Records"),
       columns: columns.map(prettyHeader),
       rows: data.rows.map((r) => columns.map((c) => formatCell(c, r[c]))),
       summaryItems,
@@ -157,21 +158,15 @@ export function ReportsPage() {
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 no-print">
-        <div>
-          <h2 className="text-base font-bold text-[#182230]">Reports & Financial Analytics</h2>
-          <p className="text-xs text-[#758195]">
-            10 verified database-driven reports with PDF, CSV, and print exports.
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-end empty:hidden gap-3 no-print">
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             variant="secondary"
             icon={<Printer className="w-3.5 h-3.5" />}
             onClick={() => window.print()}
           >
-            Print
+            {tr("Print")}
           </Button>
           <Button
             size="sm"
@@ -180,7 +175,7 @@ export function ReportsPage() {
             disabled={!data || data.rows.length === 0}
             onClick={handleExportCsv}
           >
-            CSV
+            {tr("Download CSV")}
           </Button>
           <Button
             size="sm"
@@ -188,14 +183,14 @@ export function ReportsPage() {
             disabled={!data || data.rows.length === 0}
             onClick={handleExportPdf}
           >
-            Download PDF
+            {tr("Download PDF")}
           </Button>
         </div>
       </div>
 
       {/* Filters Card */}
       <Card
-        title="Report Selection & Filters"
+        title={tr("Filters")}
         action={
           <Button
             size="sm"
@@ -212,14 +207,14 @@ export function ReportsPage() {
               setPaymentStatus('ALL');
             }}
           >
-            Reset Filters
+            {tr("Reset Filters")}
           </Button>
         }
         className="no-print"
       >
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           <SelectField
-            label="Report Category"
+            label={tr("Report Category")}
             value={reportType}
             onChange={(e) => setReportType(e.target.value)}
             className="lg:col-span-2"
@@ -231,61 +226,61 @@ export function ReportsPage() {
             ))}
           </SelectField>
           <InputField
-            label="Specific Date"
+            label={tr("Specific Date")}
             type="date"
             value={specificDate}
             onChange={(e) => setSpecificDate(e.target.value)}
           />
           <InputField
-            label="Month (YYYY-MM)"
+            label={tr("Month (YYYY-MM)")}
             type="month"
             value={month}
             onChange={(e) => setMonth(e.target.value)}
           />
           <InputField
-            label="Year (YYYY)"
-            placeholder="e.g. 2026"
+            label={tr("Year (YYYY)")}
+            placeholder={tr("e.g. 2026")}
             value={year}
             onChange={(e) => setYear(e.target.value)}
           />
           <InputField
-            label="Date From"
+            label={tr("Date From")}
             type="date"
             value={dateFrom}
             onChange={(e) => setDateFrom(e.target.value)}
           />
           <InputField
-            label="Date To"
+            label={tr("Date To")}
             type="date"
             value={dateTo}
             onChange={(e) => setDateTo(e.target.value)}
           />
           <SelectField
-            label="Chit Type"
+            label={tr("Chit Type")}
             value={chitCategory}
             onChange={(e) => setChitCategory(e.target.value)}
           >
-            <option value="ALL">All Types</option>
-            <option value="FIXED">Fixed Chit</option>
-            <option value="BID">Bid Chit</option>
+            <option value="ALL">{tr("All Types")}</option>
+            <option value="FIXED">{tr("Fixed Chit")}</option>
+            <option value="BID">{tr("Bid Chit")}</option>
           </SelectField>
           <SelectField
-            label="Fixed Series"
+            label={tr("Fixed Series")}
             value={seriesCode}
             onChange={(e) => setSeriesCode(e.target.value)}
           >
-            <option value="ALL">All Series</option>
-            <option value="A">Series A</option>
-            <option value="B">Series B</option>
-            <option value="C">Series C</option>
-            <option value="D">Series D</option>
+            <option value="ALL">{tr("All Series")}</option>
+            <option value="A">{tr("Series A")}</option>
+            <option value="B">{tr("Series B")}</option>
+            <option value="C">{tr("Series C")}</option>
+            <option value="D">{tr("Series D")}</option>
           </SelectField>
           <SelectField
-            label="Customer"
+            label={tr("Customer")}
             value={customerId}
             onChange={(e) => setCustomerId(e.target.value)}
           >
-            <option value="">All Customers</option>
+            <option value="">{tr("All Customers")}</option>
             {customers.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.full_name} ({c.customer_code})
@@ -293,14 +288,14 @@ export function ReportsPage() {
             ))}
           </SelectField>
           <SelectField
-            label="Payment Status"
+            label={tr("Transaction status")}
             value={paymentStatus}
             onChange={(e) => setPaymentStatus(e.target.value)}
           >
-            <option value="ALL">All Statuses</option>
-            <option value="COMPLETED">Completed</option>
-            <option value="PENDING_VERIFICATION">Pending Verification</option>
-            <option value="REVERSED">Reversed</option>
+            <option value="ALL">{tr("All Statuses")}</option>
+            <option value="COMPLETED">{tr("Completed")}</option>
+            <option value="PENDING_VERIFICATION">{tr("Pending Verification")}</option>
+            <option value="REVERSED">{tr("Reversed")}</option>
           </SelectField>
           <div className="flex items-end">
             <Button
@@ -309,7 +304,7 @@ export function ReportsPage() {
               icon={<Filter className="w-3.5 h-3.5" />}
               onClick={fetchReport}
             >
-              Apply Filters
+              {tr("Apply Filters")}
             </Button>
           </div>
         </div>
@@ -317,14 +312,14 @@ export function ReportsPage() {
 
       {/* Report Output */}
       {loading ? (
-        <LoadingState label="Generating report from ledger..." />
+        <LoadingState label={tr("Generating report from ledger...")} />
       ) : error ? (
         <ErrorBanner message={error} onRetry={fetchReport} />
       ) : data ? (
         <Card
           title={REPORT_TYPES.find((r) => r.id === reportType)?.label}
           subtitle={`Generated ${new Date().toLocaleDateString('en-IN')} · ${
-            filterSummaryText || 'All Records'
+            filterSummaryText || tr("All Records")
           }`}
           noPadding
         >
@@ -340,7 +335,7 @@ export function ReportsPage() {
 
           {data.rows.length === 0 ? (
             <div className="p-10 text-center text-xs text-[#758195]">
-              No matching records found for the selected filters.
+              {tr("No matching records.")}
             </div>
           ) : (
             <div className="overflow-x-auto">

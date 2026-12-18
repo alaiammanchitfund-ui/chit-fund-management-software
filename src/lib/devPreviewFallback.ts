@@ -1,3 +1,4 @@
+import { billingContact } from '../../shared/billing';
 import { BID_1L_STANDARD_SCHEDULE, BID_SCHEMES_DATA } from '@shared/bidChitData';
 import { FIXED_SCHEDULE_DATA, FIXED_SERIES_DATA } from '@shared/fixedChitData';
 import { generateFixedRegistrationPreview } from '@shared/fixedChitEngine';
@@ -90,7 +91,7 @@ const SAMPLE_FIXED_GROUPS = [
   {
     id: 1,
     group_code: 'FX-A-001',
-    group_name: 'Fixed Series A - Preview Batch 01',
+    group_name: 'A1',
     series_code: 'A',
     series_name: 'Series A — ₹1 Lakh',
     chit_value_paise: 10000000,
@@ -99,12 +100,14 @@ const SAMPLE_FIXED_GROUPS = [
     enforce_unique_withdrawal_month: 1,
     status: 'ACTIVE',
     member_count: 2,
+    active_members: 2,
+    completed_members: 0,
     taken_months_csv: '2,7',
   },
   {
     id: 2,
     group_code: 'FX-B-002',
-    group_name: 'Fixed Series B - Preview Batch 01',
+    group_name: 'B1',
     series_code: 'B',
     series_name: 'Series B — ₹2 Lakh',
     chit_value_paise: 20000000,
@@ -113,6 +116,8 @@ const SAMPLE_FIXED_GROUPS = [
     enforce_unique_withdrawal_month: 1,
     status: 'ACTIVE',
     member_count: 1,
+    active_members: 1,
+    completed_members: 0,
     taken_months_csv: '12',
   },
 ];
@@ -124,8 +129,10 @@ const SAMPLE_FIXED_MEMBERSHIPS = [
     customer_id: 1,
     customer_name: 'Raghavendra Kulkarni',
     customer_code: 'CUS-0001',
+    customer_mobile: '9845011223',
     group_id: 1,
-    group_name: 'Fixed Series A - Preview Batch 01',
+    group_code: 'FX-A-001',
+    group_name: 'A1',
     series_code: 'A',
     chit_value_paise: 10000000,
     withdrawal_month: 7,
@@ -136,6 +143,10 @@ const SAMPLE_FIXED_MEMBERSHIPS = [
     payout_status: 'PENDING',
     membership_status: 'ACTIVE',
     registration_date: '2026-07-01',
+    paid_installments: 5,
+    pending_installments: 15,
+    overdue_installments: 0,
+    payment_status: 'PENDING',
   },
   {
     id: 2,
@@ -143,8 +154,10 @@ const SAMPLE_FIXED_MEMBERSHIPS = [
     customer_id: 2,
     customer_name: 'Meenakshi Sundaram',
     customer_code: 'CUS-0002',
+    customer_mobile: '9840022334',
     group_id: 1,
-    group_name: 'Fixed Series A - Preview Batch 01',
+    group_code: 'FX-A-001',
+    group_name: 'A1',
     series_code: 'A',
     chit_value_paise: 10000000,
     withdrawal_month: 2,
@@ -155,6 +168,10 @@ const SAMPLE_FIXED_MEMBERSHIPS = [
     payout_status: 'PAID',
     membership_status: 'ACTIVE',
     registration_date: '2026-07-01',
+    paid_installments: 5,
+    pending_installments: 15,
+    overdue_installments: 0,
+    payment_status: 'PENDING',
   },
 ];
 
@@ -162,7 +179,7 @@ const SAMPLE_BID_GROUPS = [
   {
     id: 1,
     group_code: 'BD-3L-001',
-    group_name: 'Bid ₹3L Live Auction - Preview 01',
+    group_name: 'BID1',
     scheme_id: 2,
     scheme_code: 'BID_3L',
     scheme_name: '₹3 Lakh Live Auction Chit',
@@ -178,6 +195,8 @@ const SAMPLE_BID_GROUPS = [
     start_date: '2026-09-01',
     status: 'ACTIVE',
     enrolled_members: 4,
+    active_members: 4,
+    completed_members: 0,
     finalized_months: 2,
   },
 ];
@@ -196,7 +215,7 @@ const SAMPLE_PAYMENTS = [
     payment_status: 'COMPLETED',
     payment_date: '2026-11-05',
     transaction_ref: 'PREVIEW-UPI-001',
-    group_name: 'Fixed Series A - Preview Batch 01',
+    group_name: 'A1',
     receipt_id: 1,
     receipt_number: 'RCP-2026-00001',
     recorded_by_name: 'Development Preview Admin',
@@ -215,7 +234,7 @@ const SAMPLE_PAYMENTS = [
     payment_status: 'COMPLETED',
     payment_date: '2026-11-10',
     transaction_ref: 'PREVIEW-NEFT-002',
-    group_name: 'Bid ₹3L Live Auction - Preview 01',
+    group_name: 'BID1',
     receipt_id: 2,
     receipt_number: 'RCP-2026-00002',
     recorded_by_name: 'Development Preview Admin',
@@ -234,7 +253,7 @@ const SAMPLE_PAYMENTS = [
     payment_status: 'PENDING_VERIFICATION',
     payment_date: '2026-12-02',
     transaction_ref: 'CHQ-771204',
-    group_name: 'Fixed Series B - Preview Batch 01',
+    group_name: 'B1',
     receipt_id: null,
     receipt_number: null,
     recorded_by_name: 'Development Preview Admin',
@@ -248,14 +267,14 @@ const SAMPLE_OPEN_DUES = [
     due_id: 101,
     membership_id: 1,
     membership_code: 'FXM-A-0001',
-    group_name: 'Fixed Series A - Preview Batch 01',
+    group_name: 'A1',
     series_code: 'A',
     month_number: 6,
     due_date: '2026-12-01',
     installment_paise: 400000,
     amount_paid_paise: 0,
     balance_paise: 400000,
-    status: 'OVERDUE',
+    status: 'UNPAID',
     customer_id: 1,
     customer_name: 'Raghavendra Kulkarni',
     customer_code: 'CUS-0001',
@@ -266,7 +285,7 @@ const SAMPLE_OPEN_DUES = [
     due_id: 201,
     membership_id: 3,
     membership_code: 'BDM-0003',
-    group_name: 'Bid ₹3L Live Auction - Preview 01',
+    group_name: 'BID1',
     series_code: 'BID_3L',
     month_number: 1,
     due_date: '2026-09-01',
@@ -290,7 +309,7 @@ const SAMPLE_RECEIPTS = [
     customer_name: 'Raghavendra Kulkarni',
     customer_code: 'CUS-0001',
     chit_category: 'FIXED',
-    group_name: 'Fixed Series A - Preview Batch 01',
+    group_name: 'A1',
     month_number: 5,
     amount_paise: 400000,
     remaining_outstanding_paise: 8300000,
@@ -306,7 +325,7 @@ const SAMPLE_RECEIPTS = [
     customer_name: 'Priya Venkatesh',
     customer_code: 'CUS-0004',
     chit_category: 'BID',
-    group_name: 'Bid ₹3L Live Auction - Preview 01',
+    group_name: 'BID1',
     month_number: 1,
     amount_paise: 1295000,
     remaining_outstanding_paise: 0,
@@ -319,9 +338,9 @@ const SAMPLE_RECEIPTS = [
 const SAMPLE_NOTIFICATIONS = [
   {
     id: 1,
-    type: 'OVERDUE_ALERT',
-    title: 'Overdue Fixed Chit Due — Raghavendra Kulkarni',
-    message: 'Month 6 installment (₹4,000) is awaiting payment in Fixed Series A - Preview Batch 01.',
+    type: 'DUE_REMINDER',
+    title: 'Unpaid Fixed Chit Due — Raghavendra Kulkarni',
+    message: 'Month 6 installment (₹4,000) is awaiting payment in A1.',
     severity: 'WARNING',
     is_read: 0,
     created_at: '2026-12-11 09:30:00',
@@ -339,10 +358,10 @@ const SAMPLE_NOTIFICATIONS = [
 
 const SAMPLE_COMPANY = {
   id: 1,
-  company_name: 'ChitFlow Financial Services Pvt. Ltd.',
+  company_name: billingContact.name,
   company_logo_url: null,
-  address: '142 MG Road, Commercial Complex, Bengaluru - 560001',
-  phone: '+91 80 4120 9900',
+  address: billingContact.address,
+  phone: billingContact.phone,
   email: 'accounts@chitflow.in',
   currency_code: 'INR',
   date_format: 'DD/MM/YYYY',
@@ -439,7 +458,7 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
             withdrawal_month: 7,
             payout_amount_paise: 9600000,
             customer_name: 'Raghavendra Kulkarni',
-            group_name: 'Fixed Series A - Preview Batch 01',
+            group_name: 'A1',
             expected_payout_date: '2027-01-01',
           },
         ],
@@ -543,6 +562,24 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
         consentGiven: true,
         consentAt: '2026-12-08 10:15:00',
       },
+      aadhaar: {
+        status: cust.kyc_status === 'VERIFIED' ? 'VERIFIED' : 'PENDING_VERIFICATION',
+        maskedNumber: 'XXXX-XXXX-1201',
+        rejectionReason: null,
+        updatedAt: cust.kyc_status === 'VERIFIED' ? '2026-12-08 14:00:00' : '2026-12-08 10:15:00',
+        verifiedByName: cust.kyc_status === 'VERIFIED' ? 'Development Preview Admin' : null,
+        documentAvailable: true,
+        document: docs[0],
+      },
+      pan: {
+        status: cust.kyc_status === 'VERIFIED' ? 'VERIFIED' : 'PENDING_VERIFICATION',
+        maskedNumber: 'ABXXX1234F',
+        rejectionReason: null,
+        updatedAt: cust.kyc_status === 'VERIFIED' ? '2026-12-08 14:05:00' : '2026-12-08 10:18:00',
+        verifiedByName: cust.kyc_status === 'VERIFIED' ? 'Development Preview Admin' : null,
+        documentAvailable: true,
+        document: docs[1],
+      },
       evaluation,
       categories,
       documents: docs,
@@ -569,13 +606,84 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
     } as T;
   }
 
+  if (cleanPath.startsWith('/api/customers/available-members/fixed/')) {
+    return { customers: SAMPLE_CUSTOMERS.filter(c => c.status === 'ACTIVE') } as T;
+  }
+
+  if (cleanPath === '/api/customers/lookup') {
+    const queryStr = path.split('?')[1] || '';
+    const mobile = (new URLSearchParams(queryStr).get('mobile') || '').replace(/\D/g, '').slice(-10);
+    const matches =
+      mobile.length === 10
+        ? SAMPLE_CUSTOMERS.filter((c) => c.mobile.replace(/\D/g, '').slice(-10) === mobile).map((c) => ({
+            ...c,
+            matchType: 'PRIMARY_MOBILE',
+          }))
+        : [];
+    return { matches } as T;
+  }
+
   if (cleanPath === '/api/customers') {
     const queryStr = path.split('?')[1] || '';
     const params = new URLSearchParams(queryStr);
     const search = (params.get('search') || '').trim().toLowerCase();
     const status = (params.get('status') || '').trim().toUpperCase();
-    const filtered = SAMPLE_CUSTOMERS.filter((c) => {
+    const kycStatus = (params.get('kycStatus') || '').trim().toUpperCase();
+    const fixedChit = (params.get('fixedChit') || '').trim().toUpperCase();
+    const bidChit = (params.get('bidChit') || '').trim().toUpperCase();
+    const chitGroup = (params.get('chitGroup') || '').trim().toUpperCase();
+
+    const withGroups = SAMPLE_CUSTOMERS.map((c) => {
+      const fixedAssocs = SAMPLE_FIXED_MEMBERSHIPS.filter((m) => m.customer_id === c.id).map((m) => ({
+        chitCategory: 'FIXED' as const,
+        groupId: m.group_id,
+        groupCode: m.group_id === 1 ? 'FX-A-001' : 'FX-B-002',
+        groupName: m.group_name,
+        membershipStatus: m.membership_status,
+        groupStatus: 'ACTIVE',
+      }));
+      const bidAssocs =
+        c.id === 4 || c.id === 3 || c.id === 1
+          ? [
+              {
+                chitCategory: 'BID' as const,
+                groupId: 1,
+                groupCode: 'BD-3L-001',
+                groupName: SAMPLE_BID_GROUPS[0].group_name,
+                membershipStatus: 'ACTIVE',
+                groupStatus: 'ACTIVE',
+              },
+            ]
+          : [];
+      return {
+        ...c,
+        aadhaar_kyc_status: c.kyc_status === 'VERIFIED' ? 'VERIFIED' : 'PENDING_VERIFICATION',
+        pan_kyc_status: c.kyc_status === 'VERIFIED' ? 'VERIFIED' : 'PENDING_VERIFICATION',
+        associated_groups: [...fixedAssocs, ...bidAssocs],
+      };
+    });
+
+    const filtered = withGroups.filter((c) => {
       if (status && status !== 'ALL' && c.status !== status) return false;
+      if (kycStatus && kycStatus !== 'ALL') {
+        if (kycStatus === 'PENDING_VERIFICATION') {
+          if (!['PENDING_VERIFICATION', 'UNDER_REVIEW', 'INCOMPLETE'].includes(c.kyc_status)) return false;
+        } else if (c.kyc_status !== kycStatus) {
+          return false;
+        }
+      }
+      const hasFixed = c.associated_groups.some((g) => g.chitCategory === 'FIXED');
+      const hasBid = c.associated_groups.some((g) => g.chitCategory === 'BID');
+      if (fixedChit === 'YES' && !hasFixed) return false;
+      if (fixedChit === 'NO' && hasFixed) return false;
+      if (bidChit === 'YES' && !hasBid) return false;
+      if (bidChit === 'NO' && hasBid) return false;
+      if (chitGroup && chitGroup !== 'ALL') {
+        const [cat, gidStr] = chitGroup.split(':');
+        if (!c.associated_groups.some((g) => g.chitCategory === cat && g.groupId === Number(gidStr))) {
+          return false;
+        }
+      }
       if (
         search &&
         !c.full_name.toLowerCase().includes(search) &&
@@ -586,18 +694,89 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
       }
       return true;
     });
-    return { customers: filtered } as T;
+    return {
+      customers: filtered,
+      filterOptions: {
+        fixedGroups: SAMPLE_FIXED_GROUPS.map((g) => ({
+          id: g.id,
+          group_code: g.group_code,
+          group_name: g.group_name,
+          series_code: g.series_code,
+          status: g.status,
+        })),
+        bidGroups: SAMPLE_BID_GROUPS.map((g) => ({
+          id: g.id,
+          group_code: g.group_code,
+          group_name: g.group_name,
+          status: g.status,
+        })),
+      },
+    } as T;
   }
 
+  const customerExportMatch = cleanPath.match(/^\/api\/customers\/(\d+)\/export$/);
   const customerMatch = cleanPath.match(/^\/api\/customers\/(\d+)$/);
-  if (customerMatch) {
-    const id = Number(customerMatch[1]);
+  if (customerMatch || customerExportMatch) {
+    const id = Number((customerMatch || customerExportMatch)![1]);
     const customer = SAMPLE_CUSTOMERS.find((c) => c.id === id) || SAMPLE_CUSTOMERS[0];
+    const fixedMemberships = SAMPLE_FIXED_MEMBERSHIPS.filter((m) => m.customer_id === customer.id).map((m) => ({
+      ...m,
+      group_code: 'FX-A-001',
+      group_status: 'ACTIVE',
+      duration_months: 20,
+      joined_date: m.registration_date,
+      min_installment_paise: 400000,
+      max_installment_paise: 600000,
+      outstanding_paise: m.remaining_paise,
+      current_payment_status: m.remaining_paise > 0 ? 'PENDING' : 'PAID',
+    }));
+    const payments = SAMPLE_PAYMENTS.filter((p) => p.customer_id === customer.id).map((p) => ({
+      ...p,
+      amount_due_paise: p.amount_paise,
+    }));
+    const outstandingDues = SAMPLE_OPEN_DUES.filter((d) => d.customer_id === customer.id);
+    const kycSummary = getDevPreviewFallbackResponse<Record<string, unknown>>(
+      `/api/kyc/customers/${customer.id}`,
+      'GET',
+    );
+    const financialSummary = {
+      totalPaidPaise: payments.filter((p) => p.payment_status === 'COMPLETED').reduce((s, p) => s + p.amount_paise, 0),
+      totalPendingPaise: outstandingDues.reduce((s, d) => s + d.balance_paise, 0),
+      paidInstallmentsCount: payments.filter((p) => p.payment_status === 'COMPLETED').length,
+      pendingInstallmentsCount: outstandingDues.length,
+      overdueInstallmentsCount: outstandingDues.filter((d) => d.status === 'UNPAID').length,
+    };
+
+    if (customerExportMatch) {
+      return {
+        generatedAt: new Date().toISOString(),
+        company: SAMPLE_COMPANY,
+        customer,
+        kyc: {
+          overallStatus: customer.kyc_status,
+          aadhaar: (kycSummary as { aadhaar?: unknown })?.aadhaar,
+          pan: (kycSummary as { pan?: unknown })?.pan,
+        },
+        fixedMemberships,
+        bidMemberships: [],
+        payments,
+        installmentSchedule: outstandingDues,
+        financialSummary,
+      } as T;
+    }
+
     return {
       customer,
-      fixedMemberships: SAMPLE_FIXED_MEMBERSHIPS.filter((m) => m.customer_id === customer.id),
+      fixedMemberships,
       bidMemberships: [],
-      payments: SAMPLE_PAYMENTS.filter((p) => p.customer_id === customer.id),
+      payments,
+      outstandingDues,
+      installmentSchedule: outstandingDues,
+      receipts: SAMPLE_RECEIPTS.filter((r) => r.customer_code === customer.customer_code),
+      payouts: [],
+      activityLogs: [],
+      kycSummary,
+      financialSummary,
     } as T;
   }
 
@@ -644,8 +823,14 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
         installment_type: row.installmentType,
         installment_paise: row.installmentPaise,
         amount_paid_paise: row.monthNumber <= 5 ? row.installmentPaise : 0,
+        balance_paise: row.monthNumber <= 5 ? 0 : row.installmentPaise,
         status: row.monthNumber <= 5 ? 'PAID' : 'PENDING',
         is_withdrawal_month: row.isWithdrawalMonth ? 1 : 0,
+        latest_payment_id: row.monthNumber <= 5 ? idx + 1 : null,
+        paid_date: row.monthNumber <= 5 ? `2026-${String(((6 + row.monthNumber - 1) % 12) + 1).padStart(2, '0')}-01` : null,
+        payment_method: row.monthNumber <= 5 ? 'UPI' : null,
+        receipt_id: row.monthNumber <= 5 ? idx + 1 : null,
+        receipt_number: row.monthNumber <= 5 ? `RCP-2026-0000${idx + 1}` : null,
       })),
       payout:
         membership.payout_status === 'PAID'
@@ -681,7 +866,7 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
   }
 
   if (cleanPath === '/api/bid-chit/groups') {
-    return { groups: SAMPLE_BID_GROUPS } as T;
+    return { groups: SAMPLE_BID_GROUPS, nextGroupName: 'BID2' } as T;
   }
 
   const bidGroupMatch = cleanPath.match(/^\/api\/bid-chit\/groups\/(\d+)$/);
@@ -694,9 +879,16 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
         customer_id: c.id,
         customer_name: c.full_name,
         customer_code: c.customer_code,
+        customer_mobile: c.mobile,
         slot_number: idx + 1,
         has_won: idx === 3 ? 1 : 0,
         won_month: idx === 3 ? 1 : null,
+        total_paid_paise: 1500000,
+        outstanding_paise: 1295000,
+        paid_installments: 1,
+        pending_installments: 1,
+        overdue_installments: 0,
+        payment_status: 'PENDING',
         status: 'ACTIVE',
       })),
       months: [
@@ -707,7 +899,7 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
           auction_date: '2026-09-05',
           is_reserved: 0,
           winner_member_id: 4,
-          winner_name: 'Priya Venkatesh',
+          winner_customer_name: 'Priya Venkatesh',
           applied_bid_paise: 5000000,
           payout_paise: 24100000,
           commission_paise: 900000,
@@ -715,6 +907,12 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
           individual_dividend_paise: 205000,
           installment_paise: 1295000,
           status: 'FINALIZED',
+          display_status: 'COMPLETED',
+          paid_members_count: SAMPLE_CUSTOMERS.length,
+          unpaid_members_count: 0,
+          overdue_members_count: 0,
+          collected_paise: 1295000 * SAMPLE_CUSTOMERS.length,
+          remaining_paise: 0,
           payout_code: 'PAYOUT-BD-00001',
         },
         {
@@ -724,7 +922,7 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
           auction_date: '2026-10-05',
           is_reserved: 1,
           winner_member_id: null,
-          winner_name: null,
+          winner_customer_name: null,
           applied_bid_paise: 0,
           payout_paise: 0,
           commission_paise: 0,
@@ -732,9 +930,94 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
           individual_dividend_paise: 0,
           installment_paise: 1500000,
           status: 'FINALIZED',
+          display_status: 'PAYMENT_PENDING',
+          paid_members_count: 0,
+          unpaid_members_count: SAMPLE_CUSTOMERS.length,
+          overdue_members_count: 0,
+          collected_paise: 0,
+          remaining_paise: 1500000 * SAMPLE_CUSTOMERS.length,
           payout_code: null,
         },
       ],
+      monthDues: SAMPLE_CUSTOMERS.map((c, idx) => ({
+        due_id: idx + 100,
+        bid_month_id: 2,
+        bid_member_id: idx + 1,
+        customer_id: c.id,
+        month_number: 2,
+        due_date: '2026-10-01',
+        installment_paise: 1500000,
+        amount_paid_paise: 0,
+        balance_paise: 1500000,
+        raw_status: 'PENDING',
+        membership_code: `BDM-${String(idx + 1).padStart(4, '0')}`,
+        slot_number: idx + 1,
+        customer_name: c.full_name,
+        customer_code: c.customer_code,
+        customer_mobile: c.mobile,
+      })),
+    } as T;
+  }
+
+  const bidMemberMatch = cleanPath.match(/^\/api\/bid-chit\/members\/(\d+)$/);
+  if (bidMemberMatch) {
+    const memberId = Number(bidMemberMatch[1]);
+    const cust = SAMPLE_CUSTOMERS[(memberId - 1) % SAMPLE_CUSTOMERS.length] || SAMPLE_CUSTOMERS[0];
+    const g = SAMPLE_BID_GROUPS[0];
+    return {
+      member: {
+        id: memberId,
+        membership_code: `BDM-${String(memberId).padStart(4, '0')}`,
+        customer_id: cust.id,
+        customer_name: cust.full_name,
+        customer_code: cust.customer_code,
+        customer_mobile: cust.mobile,
+        group_name: g.group_name,
+        group_code: g.group_code,
+        chit_value_paise: g.chit_value_paise,
+        joined_date: g.start_date,
+        slot_number: memberId,
+        has_won: memberId === 4 ? 1 : 0,
+        won_month: memberId === 4 ? 1 : null,
+        total_due_paise: 2795000,
+        total_paid_paise: 1500000,
+        remaining_paise: 1295000,
+        status: 'ACTIVE',
+      },
+      dues: [
+        {
+          id: 101,
+          month_number: 1,
+          due_date: '2026-09-01',
+          auction_date: '2026-09-05',
+          applied_bid_paise: 5000000,
+          individual_dividend_paise: 205000,
+          is_reserved: 0,
+          installment_paise: 1500000,
+          amount_paid_paise: 1500000,
+          balance_paise: 0,
+          status: 'PAID',
+          latest_payment_id: 2,
+          paid_date: '2026-09-02',
+          payment_method: 'UPI',
+          receipt_id: 2,
+          receipt_number: 'RCP-2026-00002',
+        },
+        {
+          id: 102,
+          month_number: 2,
+          due_date: '2026-10-01',
+          auction_date: '2026-10-05',
+          applied_bid_paise: 0,
+          individual_dividend_paise: 0,
+          is_reserved: 1,
+          installment_paise: 1295000,
+          amount_paid_paise: 0,
+          balance_paise: 1295000,
+          status: 'PENDING',
+        },
+      ],
+      upcomingMonths: [],
     } as T;
   }
 
@@ -757,6 +1040,7 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
     return {
       receipt: {
         ...receipt,
+        membership_code: 'FXM-A-0001',
         issued_by_name: 'Development Preview Admin',
       },
       company: SAMPLE_COMPANY,
@@ -842,7 +1126,7 @@ export function getDevPreviewFallbackResponse<T>(path: string, method = 'GET'): 
     return {
       customers: SAMPLE_CUSTOMERS.slice(0, 3),
       groups: [
-        { id: 1, group_code: 'FX-A-001', group_name: 'Fixed Series A - Preview Batch 01', category: 'FIXED' },
+        { id: 1, group_code: 'FX-A-001', group_name: 'A1', category: 'FIXED' },
       ],
       receipts: SAMPLE_RECEIPTS,
     } as T;

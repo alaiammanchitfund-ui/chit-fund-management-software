@@ -12,7 +12,7 @@ export const KYC_ALLOWED_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.pdf'] as const
 export const DEFAULT_KYC_CATEGORIES: Array<Omit<KycDocumentCategory, 'id'>> = [
   {
     code: 'AADHAAR_FRONT',
-    label: 'Aadhaar Card – Front',
+    label: 'Aadhaar Card Front',
     description: 'Clear front image or PDF of Aadhaar card (or use an accepted alternative ID below).',
     isMandatoryByDefault: true,
     isAlternativeId: false,
@@ -23,7 +23,7 @@ export const DEFAULT_KYC_CATEGORIES: Array<Omit<KycDocumentCategory, 'id'>> = [
     code: 'AADHAAR_BACK',
     label: 'Aadhaar Card – Back',
     description: 'Clear back image or PDF showing residential address.',
-    isMandatoryByDefault: true,
+    isMandatoryByDefault: false,
     isAlternativeId: false,
     isActive: true,
     sortOrder: 2,
@@ -133,7 +133,7 @@ export interface KycEvaluationResult {
 
 /**
  * Determines required documents for a customer based on their identity mode
- * (Aadhaar Front + Back + PAN, OR an accepted Alternative ID + PAN)
+ * (Aadhaar Front + PAN, OR an accepted Alternative ID + PAN)
  * plus any additional active mandatory categories.
  */
 export function getRequiredDocumentCodes(params: {

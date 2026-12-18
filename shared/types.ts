@@ -2,7 +2,7 @@ import type { RoundingPolicy } from './money';
 
 export type FixedSeriesCode = 'A' | 'B' | 'C' | 'D';
 
-export type UserRoleName = 'SUPER_ADMIN' | 'ADMIN';
+export type UserRoleName = 'SUPER_ADMIN' | 'ADMIN' | 'developer_admin' | 'client_admin';
 
 export type PermissionKey =
   | 'customers.view'
@@ -26,7 +26,8 @@ export type PermissionKey =
   | 'notifications.manage'
   | 'users.manage'
   | 'audit.view'
-  | 'settings.manage';
+  | 'settings.manage'
+  | 'demo.reset';
 
 export type CustomerStatus = 'ACTIVE' | 'INACTIVE' | 'CLOSED' | 'BLACKLISTED';
 export type PaymentMethod = 'CASH' | 'UPI' | 'BANK_TRANSFER' | 'CHEQUE' | 'OTHER';
@@ -59,6 +60,7 @@ export interface AuthUser {
   roleDisplayName: string;
   permissions: PermissionKey[];
   isActive: boolean;
+  mustChangePassword?: boolean;
   lastLoginAt: string | null;
   createdAt: string;
 }
@@ -119,13 +121,24 @@ export interface KycAuditLogRecord {
   createdAt: string;
 }
 
+export type SimpleKycStatus = 'NOT_SUBMITTED' | 'PENDING_VERIFICATION' | 'VERIFIED' | 'REJECTED';
+
+export type CustomerGender = 'MALE' | 'FEMALE' | 'OTHER';
+
 export interface Customer {
   id: number;
   customerCode: string;
   fullName: string;
+  fatherHusbandName?: string | null;
+  gender?: string | null;
   mobile: string;
+  alternateMobile?: string | null;
   email: string | null;
   address: string;
+  city?: string | null;
+  district?: string | null;
+  state?: string | null;
+  pinCode?: string | null;
   dateOfBirth: string | null;
   governmentIdRef: string | null;
   registrationDate: string;
@@ -135,6 +148,14 @@ export interface Customer {
   kycAlternativeIdType?: string | null;
   kycConsentGiven?: boolean;
   kycConsentAt?: string | null;
+  aadhaarKycStatus?: SimpleKycStatus;
+  aadhaarMaskedNumber?: string | null;
+  aadhaarRejectionReason?: string | null;
+  aadhaarUpdatedAt?: string | null;
+  panKycStatus?: SimpleKycStatus;
+  panMaskedNumber?: string | null;
+  panRejectionReason?: string | null;
+  panUpdatedAt?: string | null;
   notes: string | null;
   isDemo: boolean;
   createdAt: string;

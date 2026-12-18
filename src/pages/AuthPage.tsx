@@ -1,3 +1,4 @@
+import { t as tr } from '@/lib/language';
 import React, { useState } from 'react';
 import { LayoutDashboard, Lock, ShieldCheck, UserPlus } from 'lucide-react';
 import { Button, Card, ErrorBanner, InputField } from '@/components/ui/Primitives';
@@ -29,7 +30,7 @@ export function AuthPage() {
     try {
       await login(identifier, password);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Login failed');
+      setError(err instanceof Error ? err.message : tr("Login failed"));
     } finally {
       setSubmitting(false);
     }
@@ -60,7 +61,7 @@ export function AuthPage() {
       });
       await refreshSession();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Initial setup failed');
+      setError(err instanceof Error ? err.message : tr("Initial setup failed"));
     } finally {
       setSubmitting(false);
     }
@@ -76,22 +77,19 @@ export function AuthPage() {
           </div>
           <div className="min-w-0">
             <div className="text-sm font-bold text-[#182230] truncate">ChitFlow Pro</div>
-            <div className="text-[10px] text-[#758195] truncate">
-              Commercial Chit Fund Management
-            </div>
           </div>
         </div>
 
-        <nav className="flex items-center gap-2 sm:gap-3 shrink-0">
+        {import.meta.env.DEV && <nav className="flex items-center gap-2 sm:gap-3 shrink-0">
           <button
             type="button"
             onClick={enterDevPreview}
-            className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-lg bg-[#14243A] hover:bg-[#244A73] text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 min-h-11 sm:min-h-9 px-3 sm:px-3.5 py-2 rounded-lg bg-[#14243A] hover:bg-[#244A73] text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
             <LayoutDashboard className="w-3.5 h-3.5 text-[#7AB8FF] shrink-0" />
-            <span>Admin</span>
+            <span>{tr("Open Preview")}</span>
           </button>
-        </nav>
+        </nav>}
       </header>
 
       <div className="flex-1 flex flex-col justify-center items-center p-4">
@@ -101,15 +99,11 @@ export function AuthPage() {
               CF
             </div>
             <h1 className="text-xl font-bold text-[#182230]">ChitFlow Pro</h1>
-            <p className="text-xs text-[#758195] mt-1">
-              Commercial Chit Fund Management & Accounting Platform
-            </p>
           </div>
 
         {needsInitialSetup ? (
           <Card
-            title="Initial Administrator Setup"
-            subtitle="Configure your Super Admin and operational Admin accounts to secure the platform."
+            title={tr("Set up admin accounts")}
           >
             <form onSubmit={handleSetup} className="space-y-4">
               {error && <ErrorBanner message={error} />}
@@ -117,25 +111,25 @@ export function AuthPage() {
               <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] space-y-3">
                 <div className="flex items-center gap-2 text-xs font-semibold text-[#14243A]">
                   <ShieldCheck className="w-4 h-4 text-[#3676B8]" />
-                  Primary Super Admin Account
+                  {tr("Super Admin")}
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <InputField
-                    label="Full Name"
+                    label={tr("Full Name")}
                     required
                     value={saName}
                     onChange={(e) => setSaName(e.target.value)}
-                    placeholder="e.g. Rajesh Sharma"
+                    placeholder={tr("e.g. Rajesh Sharma")}
                   />
                   <InputField
-                    label="Username"
+                    label={tr("Username")}
                     required
                     value={saUser}
                     onChange={(e) => setSaUser(e.target.value)}
                     placeholder="superadmin"
                   />
                   <InputField
-                    label="Email"
+                    label={tr("Email")}
                     type="email"
                     required
                     value={saEmail}
@@ -143,13 +137,13 @@ export function AuthPage() {
                     placeholder="owner@company.in"
                   />
                   <InputField
-                    label="Password"
+                    label={tr("Password")}
                     type="password"
                     required
                     minLength={8}
                     value={saPass}
                     onChange={(e) => setSaPass(e.target.value)}
-                    placeholder="Min. 8 characters"
+                    placeholder={tr("Min. 8 characters")}
                   />
                 </div>
               </div>
@@ -158,7 +152,7 @@ export function AuthPage() {
                 <label className="flex items-center justify-between cursor-pointer">
                   <span className="flex items-center gap-2 text-xs font-semibold text-[#14243A]">
                     <UserPlus className="w-4 h-4 text-[#16865C]" />
-                    Create Second Admin Account (Recommended)
+                    {tr("Add a second admin")}
                   </span>
                   <input
                     type="checkbox"
@@ -171,21 +165,21 @@ export function AuthPage() {
                 {includeSecondAdmin && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                     <InputField
-                      label="Full Name"
+                      label={tr("Full Name")}
                       required
                       value={adName}
                       onChange={(e) => setAdName(e.target.value)}
-                      placeholder="e.g. Anita Menon"
+                      placeholder={tr("e.g. Anita Menon")}
                     />
                     <InputField
-                      label="Username"
+                      label={tr("Username")}
                       required
                       value={adUser}
                       onChange={(e) => setAdUser(e.target.value)}
                       placeholder="admin2"
                     />
                     <InputField
-                      label="Email"
+                      label={tr("Email")}
                       type="email"
                       required
                       value={adEmail}
@@ -193,45 +187,44 @@ export function AuthPage() {
                       placeholder="ops@company.in"
                     />
                     <InputField
-                      label="Password"
+                      label={tr("Password")}
                       type="password"
                       required
                       minLength={8}
                       value={adPass}
                       onChange={(e) => setAdPass(e.target.value)}
-                      placeholder="Min. 8 characters"
+                      placeholder={tr("Min. 8 characters")}
                     />
                   </div>
                 )}
               </div>
 
               <Button type="submit" loading={submitting} className="w-full" size="lg">
-                Initialize Secure Workspace
+                {tr("Create accounts")}
               </Button>
             </form>
           </Card>
         ) : (
           <Card
-            title="Administrator Sign In"
-            subtitle="Sign in with your authorized Super Admin or Admin credentials."
+            title={tr("Admin sign in")}
           >
             <form onSubmit={handleLogin} className="space-y-4">
               {error && <ErrorBanner message={error} />}
               <InputField
-                label="Username or Email"
+                label={tr("Username or Email")}
                 required
                 value={identifier}
                 onChange={(e) => setIdentifier(e.target.value)}
-                placeholder="Enter username or email"
+                placeholder={tr("Enter username or email")}
                 autoFocus
               />
               <InputField
-                label="Password"
+                label={tr("Password")}
                 type="password"
                 required
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter password"
+                placeholder={tr("Enter password")}
               />
               <Button
                 type="submit"
@@ -240,16 +233,95 @@ export function AuthPage() {
                 className="w-full"
                 size="lg"
               >
-                Sign In to Dashboard
+                {tr("Sign in")}
               </Button>
             </form>
           </Card>
         )}
 
-        <p className="text-center text-[11px] text-[#758195] mt-4">
-          All financial transactions use integer paise arithmetic and full audit logging.
-        </p>
         </div>
+      </div>
+    </div>
+  );
+}
+
+export function ChangePasswordGate() {
+  const { user, refreshSession, logout } = useAuth();
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (newPassword.length < 8) {
+      setError(tr('New password must be at least 8 characters.'));
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError(tr('New passwords do not match.'));
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await api.post('/api/auth/change-password', { currentPassword, newPassword });
+      await refreshSession();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : tr('Password update failed.'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#F4F6F9] flex flex-col justify-center items-center p-4">
+      <div className="w-full max-w-md">
+        <Card
+          title={tr('Change Temporary Password')}
+          subtitle={
+            user
+              ? `${tr('Signed in as')} ${user.email} — ${tr('set a personal password to continue')}`
+              : undefined
+          }
+        >
+          <form onSubmit={handleSubmit} className="space-y-4">
+            {error && <ErrorBanner message={error} />}
+            <InputField
+              label={tr('Temporary Password')}
+              type="password"
+              required
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+            />
+            <InputField
+              label={tr('New Password')}
+              type="password"
+              required
+              minLength={8}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder={tr('Min. 8 characters')}
+            />
+            <InputField
+              label={tr('Confirm New Password')}
+              type="password"
+              required
+              minLength={8}
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <Button type="button" variant="secondary" onClick={() => void logout()}>
+                {tr('Sign Out')}
+              </Button>
+              <Button type="submit" loading={submitting} icon={<Lock className="w-4 h-4" />}>
+                {tr('Update Password')}
+              </Button>
+            </div>
+          </form>
+        </Card>
       </div>
     </div>
   );

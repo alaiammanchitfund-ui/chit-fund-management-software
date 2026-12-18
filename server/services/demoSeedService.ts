@@ -1,24 +1,32 @@
-import { db, runInTransaction } from '../db/database';
+import { unusedGroupName } from '../../shared/fixedGroups';
+import {
+  nextPgSequenceId,
+  pgExecute,
+  pgQuery,
+  pgQueryOne,
+  runPgTransaction,
+} from '../db/postgres';
 import { addMonthsIsoDate, generateFixedRegistrationPreview } from '../../shared/fixedChitEngine';
 import { calculateBidMonth, getBidSchemeByCode } from '../../shared/bidChitEngine';
 import { FIXED_SCHEDULE_DATA } from '../../shared/fixedChitData';
 import { BID_1L_STANDARD_SCHEDULE } from '../../shared/bidChitData';
 
 /**
- * Seeds clearly labeled demo records (`is_demo = 1`) into the real database tables
- * so evaluators can test workflows against actual database rows.
- * Never fabricates numbers in the UI.
+ * Seeds clearly labeled demo records (`is_demo = TRUE`) into the isolated database
+ * during local evaluation or synthetic testing only. Prohibited in production.
  */
-export function seedDemoData(userId: number | null): { created: boolean; message: string } {
+export async function seedDemoData(userId: number | null): Promise<{ created: boolean; message: string }> {
+  if (process.env.NODE_ENV === 'production' || process.env.VERCEL || process.env.VERCEL_ENV) {
+    throw new Error('Demo dataset seeding is strictly disabled in production environments.');
+  }
+
   const actorUserId = userId && userId > 0 ? userId : null;
-  const existing = db.prepare('SELECT COUNT(*) as cnt FROM customers WHERE is_demo = 1').get() as {
-    cnt: number;
-  };
-  if (existing.cnt > 0) {
+  const existing = await pgQueryOne<{ cnt: number }>('SELECT COUNT(*) as cnt FROM customers WHERE is_demo = TRUE');
+  if ((existing?.cnt ?? 0) > 0) {
     return { created: false, message: 'Demo dataset is already loaded.' };
   }
 
-  return runInTransaction(() => {
+  return runPgTransaction(async (client) => {
     const baseCustomers = [
       { name: 'Raghavendra Kulkarni', mobile: '9845011201', email: 'raghav.k@example.com', address: '42 Jayanagar 4th Block, Bengaluru', reg: '2026-06-01' },
       { name: 'Meenakshi Sundaram', mobile: '9845011202', email: 'meenakshi.s@example.com', address: '18 Indiranagar 100ft Rd, Bengaluru', reg: '2026-06-02' },
@@ -29,38 +37,42 @@ export function seedDemoData(userId: number | null): { created: boolean; message
     ];
 
     const customerIds: number[] = [];
-    const maxCust = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM customers').get() as { m: number }).m;
-    const insertCust = db.prepare(`
-      INSERT INTO customers (customer_code, full_name, mobile, email, address, registration_date, status, notes, is_demo)
-      VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', 'Sample demo customer record', 1)
-    `);
+    for (const c of baseCustomers) {
+      const id = await nextPgSequenceId('customers', 'id', client);
+      const code = `CUS-${String(id).padStart(4, '0')}`;
+      await pgExecute(
+        `INSERT INTO customers (id, customer_code, full_name, mobile, email, address, registration_date, status, notes, is_demo)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'ACTIVE', 'Sample demo customer record', TRUE)`,
+        [id, code, c.name, c.mobile, c.email, c.address, c.reg],
+        client,
+      );
+      customerIds.push(id);
+    }
 
-    baseCustomers.forEach((c, idx) => {
-      const code = `CUS-${String(maxCust + idx + 1).padStart(4, '0')}`;
-      const res = insertCust.run(code, c.name, c.mobile, c.email, c.address, c.reg);
-      customerIds.push(Number(res.lastInsertRowid));
-    });
+    const existingGroupNames = (
+      await pgQuery<{ group_name: string }>('SELECT group_name FROM fixed_groups', [], client)
+    ).map((g) => g.group_name);
+    const labelA = unusedGroupName('A', existingGroupNames);
+    const labelB = unusedGroupName('B', [...existingGroupNames, labelA]);
+    const labels = { A: labelA, B: labelB };
 
-    // 1. Fixed Chit Demo Groups (Series A & Series B)
-    const maxFg = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM fixed_groups').get() as { m: number }).m;
-    const fgARes = db
-      .prepare(
-        `INSERT INTO fixed_groups (group_code, group_name, series_code, start_date, enforce_unique_withdrawal_month, status, is_demo)
-         VALUES (?, 'Fixed Series A - Demo Batch 01', 'A', '2026-07-01', 1, 'ACTIVE', 1)`,
-      )
-      .run(`FX-A-${String(maxFg + 1).padStart(3, '0')}`);
-    const fgAId = Number(fgARes.lastInsertRowid);
+    const fgAId = await nextPgSequenceId('fixed_groups', 'id', client);
+    await pgExecute(
+      `INSERT INTO fixed_groups (id, group_code, group_name, series_code, start_date, enforce_unique_withdrawal_month, status, is_demo)
+       VALUES ($1, $2, $3, 'A', '2026-07-01', TRUE, 'ACTIVE', TRUE)`,
+      [fgAId, `FX-A-${String(fgAId).padStart(3, '0')}`, labels.A],
+      client,
+    );
 
-    const fgBRes = db
-      .prepare(
-        `INSERT INTO fixed_groups (group_code, group_name, series_code, start_date, enforce_unique_withdrawal_month, status, is_demo)
-         VALUES (?, 'Fixed Series B - Demo Batch 01', 'B', '2026-08-01', 1, 'ACTIVE', 1)`,
-      )
-      .run(`FX-B-${String(maxFg + 2).padStart(3, '0')}`);
-    const fgBId = Number(fgBRes.lastInsertRowid);
+    const fgBId = await nextPgSequenceId('fixed_groups', 'id', client);
+    await pgExecute(
+      `INSERT INTO fixed_groups (id, group_code, group_name, series_code, start_date, enforce_unique_withdrawal_month, status, is_demo)
+       VALUES ($1, $2, $3, 'B', '2026-08-01', TRUE, 'ACTIVE', TRUE)`,
+      [fgBId, `FX-B-${String(fgBId).padStart(3, '0')}`, labels.B],
+      client,
+    );
 
-    // Enroll 3 customers in Fixed Chit (Withdrawal months 7, 2, 12)
-    const enrollFixed = (
+    const enrollFixed = async (
       customerId: number,
       groupId: number,
       seriesCode: 'A' | 'B',
@@ -69,14 +81,13 @@ export function seedDemoData(userId: number | null): { created: boolean; message
       paidUpToMonth: number,
     ) => {
       const preview = generateFixedRegistrationPreview(seriesCode, withdrawalMonth, FIXED_SCHEDULE_DATA);
-      const maxFc = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM fixed_customers').get() as { m: number }).m;
-      const mCode = `FXM-${seriesCode}-${String(maxFc + 1).padStart(4, '0')}`;
-      const fcRes = db
-        .prepare(
-          `INSERT INTO fixed_customers (membership_code, customer_id, group_id, series_code, withdrawal_month, registration_date, payout_amount_paise, total_payable_paise, payout_status, membership_status, is_demo)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 'ACTIVE', 1)`,
-        )
-        .run(
+      const fcId = await nextPgSequenceId('fixed_customers', 'id', client);
+      const mCode = `FXM-${seriesCode}-${String(fcId).padStart(4, '0')}`;
+      await pgExecute(
+        `INSERT INTO fixed_customers (id, membership_code, customer_id, group_id, series_code, withdrawal_month, registration_date, payout_amount_paise, total_payable_paise, payout_status, membership_status, is_demo)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING', 'ACTIVE', TRUE)`,
+        [
+          fcId,
           mCode,
           customerId,
           groupId,
@@ -85,21 +96,20 @@ export function seedDemoData(userId: number | null): { created: boolean; message
           startDate,
           preview.payoutPaise,
           preview.totalPayablePaise,
-        );
-      const fcId = Number(fcRes.lastInsertRowid);
+        ],
+        client,
+      );
 
       for (const row of preview.schedule) {
         const dueDate = addMonthsIsoDate(startDate, row.monthNumber - 1);
         const isPaid = row.monthNumber <= paidUpToMonth;
-        const isOverdue = !isPaid && dueDate < '2026-12-11';
-        const status = isPaid ? 'PAID' : isOverdue ? 'OVERDUE' : 'PENDING';
+        const status = isPaid ? 'PAID' : 'PENDING';
 
-        const dueRes = db
-          .prepare(
-            `INSERT INTO fixed_dues (fixed_customer_id, customer_id, series_code, month_number, due_date, installment_type, installment_paise, amount_paid_paise, status, is_withdrawal_month)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
+        const dueRow = await pgQueryOne<{ id: number }>(
+          `INSERT INTO fixed_dues (fixed_customer_id, customer_id, series_code, month_number, due_date, installment_type, installment_paise, amount_paid_paise, status, is_withdrawal_month)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           RETURNING id`,
+          [
             fcId,
             customerId,
             seriesCode,
@@ -109,86 +119,102 @@ export function seedDemoData(userId: number | null): { created: boolean; message
             row.installmentPaise,
             isPaid ? row.installmentPaise : 0,
             status,
-            row.isWithdrawalMonth ? 1 : 0,
-          );
+            Boolean(row.isWithdrawalMonth),
+          ],
+          client,
+        );
 
-        if (isPaid) {
-          const dueId = Number(dueRes.lastInsertRowid);
-          const maxPay = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM payments').get() as { m: number }).m;
-          const pCode = `PAY-${String(maxPay + 1).padStart(5, '0')}`;
-          const pRes = db
-            .prepare(
-              `INSERT INTO payments (payment_code, customer_id, chit_category, fixed_customer_id, fixed_due_id, month_number, amount_paise, payment_method, payment_status, payment_date, transaction_ref, recorded_by, verified_by, is_demo)
-               VALUES (?, ?, 'FIXED', ?, ?, ?, ?, 'UPI', 'COMPLETED', ?, ?, ?, ?, 1)`,
-            )
-            .run(
+        if (isPaid && dueRow) {
+          const payId = await nextPgSequenceId('payments', 'id', client);
+          const pCode = `PAY-${String(payId).padStart(5, '0')}`;
+          await pgExecute(
+            `INSERT INTO payments (id, payment_code, customer_id, chit_category, fixed_customer_id, fixed_due_id, month_number, amount_paise, payment_method, payment_status, payment_date, transaction_ref, recorded_by, verified_by, is_demo)
+             VALUES ($1, $2, $3, 'FIXED', $4, $5, $6, $7, 'UPI', 'COMPLETED', $8, $9, $10, $11, TRUE)`,
+            [
+              payId,
               pCode,
               customerId,
               fcId,
-              dueId,
+              dueRow.id,
               row.monthNumber,
               row.installmentPaise,
               dueDate,
               `DEMO-UPI-${pCode}`,
               actorUserId,
               actorUserId,
-            );
-          const payId = Number(pRes.lastInsertRowid);
-          const maxRcp = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM receipts').get() as { m: number }).m;
-          db.prepare(
-            `INSERT INTO receipts (receipt_number, payment_id, customer_id, chit_category, group_name, month_number, amount_paise, remaining_outstanding_paise, payment_method, transaction_ref, issued_date, issued_by)
-             VALUES (?, ?, ?, 'FIXED', ?, ?, ?, 0, 'UPI', ?, ?, ?)`,
-          ).run(
-            `RCP-2026-${String(maxRcp + 1).padStart(5, '0')}`,
-            payId,
-            customerId,
-            `Fixed Series ${seriesCode} - Demo Batch 01`,
-            row.monthNumber,
-            row.installmentPaise,
-            `DEMO-UPI-${pCode}`,
-            dueDate,
-            actorUserId,
+            ],
+            client,
+          );
+          const rcpId = await nextPgSequenceId('receipts', 'id', client);
+          await pgExecute(
+            `INSERT INTO receipts (id, receipt_number, payment_id, customer_id, chit_category, group_name, month_number, amount_paise, remaining_outstanding_paise, payment_method, transaction_ref, issued_date, issued_by)
+             VALUES ($1, $2, $3, $4, 'FIXED', $5, $6, $7, 0, 'UPI', $8, $9, $10)`,
+            [
+              rcpId,
+              `RCP-2026-${String(rcpId).padStart(5, '0')}`,
+              payId,
+              customerId,
+              labels[seriesCode],
+              row.monthNumber,
+              row.installmentPaise,
+              `DEMO-UPI-${pCode}`,
+              dueDate,
+              actorUserId,
+            ],
+            client,
           );
         }
       }
       return fcId;
     };
 
-    enrollFixed(customerIds[0], fgAId, 'A', '2026-07-01', 7, 5);
-    const fc2Id = enrollFixed(customerIds[1], fgAId, 'A', '2026-07-01', 2, 5);
-    enrollFixed(customerIds[2], fgBId, 'B', '2026-08-01', 12, 4);
+    await enrollFixed(customerIds[0], fgAId, 'A', '2026-07-01', 7, 5);
+    const fc2Id = await enrollFixed(customerIds[1], fgAId, 'A', '2026-07-01', 2, 5);
+    await enrollFixed(customerIds[2], fgBId, 'B', '2026-08-01', 12, 4);
 
-    // Record payout for fc2 (withdrawal month 2 -> 2026-08-01)
-    const maxPo = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM payouts').get() as { m: number }).m;
-    db.prepare(
-      `INSERT INTO payouts (payout_code, chit_category, customer_id, fixed_customer_id, month_number, payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by, is_demo)
-       VALUES (?, 'FIXED', ?, ?, 2, 9600000, '2026-08-05', 'BANK_TRANSFER', 'DEMO-NEFT-001', 'PAID', 'Demo Month 2 Fixed Chit Payout', ?, 1)`,
-    ).run(`PAYOUT-FX-${String(maxPo + 1).padStart(5, '0')}`, customerIds[1], fc2Id, actorUserId);
-    db.prepare(`UPDATE fixed_customers SET payout_status = 'PAID', payout_paid_date = '2026-08-05' WHERE id = ?`).run(fc2Id);
+    const poId1 = await nextPgSequenceId('payouts', 'id', client);
+    await pgExecute(
+      `INSERT INTO payouts (id, payout_code, chit_category, customer_id, fixed_customer_id, month_number, payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by, is_demo)
+       VALUES ($1, $2, 'FIXED', $3, $4, 2, 9600000, '2026-08-05', 'BANK_TRANSFER', 'DEMO-NEFT-001', 'PAID', 'Demo Month 2 Fixed Chit Payout', $5, TRUE)`,
+      [poId1, `PAYOUT-FX-${String(poId1).padStart(5, '0')}`, customerIds[1], fc2Id, actorUserId],
+      client,
+    );
+    await pgExecute(
+      `UPDATE fixed_customers SET payout_status = 'PAID', payout_paid_date = '2026-08-05' WHERE id = $1`,
+      [fc2Id],
+      client,
+    );
 
-    // 2. Bid Chit Demo Group (₹3 Lakh Live Auction, 20 members)
     const scheme3L = getBidSchemeByCode('BID_3L');
-    const schemeDb3L = db.prepare(`SELECT id FROM bid_scheme WHERE scheme_code = 'BID_3L'`).get() as { id: number };
-    const maxBg = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM bid_group').get() as { m: number }).m;
-    const bgRes = db
-      .prepare(
-        `INSERT INTO bid_group (group_code, group_name, scheme_id, member_count, rounding_policy, winner_receives_dividend, allow_duplicate_winners, max_bid_bps, start_date, status, is_demo)
-         VALUES (?, 'Bid ₹3L Live Auction - Demo 01', ?, 20, 'FLOOR', 1, 0, 4500, '2026-09-01', 'ACTIVE', 1)`,
-      )
-      .run(`BD-3L-${String(maxBg + 1).padStart(3, '0')}`, schemeDb3L.id);
-    const bgId = Number(bgRes.lastInsertRowid);
+    const schemeDb3L = await pgQueryOne<{ id: number }>(
+      `SELECT id FROM bid_scheme WHERE scheme_code = 'BID_3L'`,
+      [],
+      client,
+    );
+    const bgId = await nextPgSequenceId('bid_group', 'id', client);
+    const maxBgNameRow = await pgQueryOne<{ last: number }>(
+      `SELECT COALESCE(MAX(CASE WHEN group_name ~ '^BID[0-9]+$' THEN SUBSTRING(group_name FROM 4)::integer ELSE 0 END), 0) AS last FROM bid_group`,
+      [],
+      client,
+    );
+    await pgExecute(
+      `INSERT INTO bid_group (id, group_code, group_name, scheme_id, member_count, rounding_policy, winner_receives_dividend, allow_duplicate_winners, max_bid_bps, start_date, status, is_demo)
+       VALUES ($1, $2, $3, $4, 20, 'FLOOR', TRUE, FALSE, 4500, '2026-09-01', 'ACTIVE', TRUE)`,
+      [bgId, `BD-3L-${String(bgId).padStart(3, '0')}`, `BID${(maxBgNameRow?.last ?? 0) + 1}`, schemeDb3L!.id],
+      client,
+    );
 
     const bidMemberIds: number[] = [];
-    const maxBm = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM bid_members').get() as { m: number }).m;
-    customerIds.forEach((cid, i) => {
-      const bmRes = db
-        .prepare(
-          `INSERT INTO bid_members (membership_code, bid_group_id, customer_id, slot_number, joined_date, status, is_demo)
-           VALUES (?, ?, ?, ?, '2026-09-01', 'ACTIVE', 1)`,
-        )
-        .run(`BDM-${String(maxBm + i + 1).padStart(4, '0')}`, bgId, cid, i + 1);
-      bidMemberIds.push(Number(bmRes.lastInsertRowid));
-    });
+    for (let i = 0; i < customerIds.length; i += 1) {
+      const bmId = await nextPgSequenceId('bid_members', 'id', client);
+      await pgExecute(
+        `INSERT INTO bid_members (id, membership_code, bid_group_id, customer_id, slot_number, joined_date, status, is_demo)
+         VALUES ($1, $2, $3, $4, $5, '2026-09-01', 'ACTIVE', TRUE)`,
+        [bmId, `BDM-${String(bmId).padStart(4, '0')}`, bgId, customerIds[i], i + 1],
+        client,
+      );
+      bidMemberIds.push(bmId);
+    }
 
     for (let m = 1; m <= scheme3L.durationMonths; m += 1) {
       const dueDate = addMonthsIsoDate('2026-09-01', m - 1);
@@ -202,12 +228,11 @@ export function seedDemoData(userId: number | null): { created: boolean; message
           roundingPolicy: 'FLOOR',
           standardSchedule: BID_1L_STANDARD_SCHEDULE,
         });
-        const bmMonth = db
-          .prepare(
-            `INSERT INTO bid_month (bid_group_id, month_number, due_date, auction_date, is_reserved, winner_member_id, winner_customer_id, applied_bid_paise, payout_paise, commission_paise, dividend_pool_paise, individual_dividend_paise, installment_paise, status, snapshot_json, finalized_by, finalized_at)
-             VALUES (?, 1, ?, '2026-09-05', 0, ?, ?, ?, ?, ?, ?, ?, ?, 'FINALIZED', ?, ?, datetime('now'))`,
-          )
-          .run(
+        const bmMonth = await pgQueryOne<{ id: number }>(
+          `INSERT INTO bid_month (bid_group_id, month_number, due_date, auction_date, is_reserved, winner_member_id, winner_customer_id, applied_bid_paise, payout_paise, commission_paise, dividend_pool_paise, individual_dividend_paise, installment_paise, status, snapshot_json, finalized_by, finalized_at)
+           VALUES ($1, 1, $2, '2026-09-05', FALSE, $3, $4, $5, $6, $7, $8, $9, $10, 'FINALIZED', $11::jsonb, $12, NOW())
+           RETURNING id`,
+          [
             bgId,
             dueDate,
             bidMemberIds[3],
@@ -220,79 +245,91 @@ export function seedDemoData(userId: number | null): { created: boolean; message
             calc.installmentPaise,
             JSON.stringify(calc),
             actorUserId,
-          );
-        const bidMonthId = Number(bmMonth.lastInsertRowid);
-        db.prepare(`UPDATE bid_members SET has_won = 1, won_month = 1 WHERE id = ?`).run(bidMemberIds[3]);
-        bidMemberIds.forEach((bmId, idx) => {
-          db.prepare(
+          ],
+          client,
+        );
+        const bidMonthId = bmMonth!.id;
+        await pgExecute(`UPDATE bid_members SET has_won = TRUE, won_month = 1 WHERE id = $1`, [bidMemberIds[3]], client);
+        for (let idx = 0; idx < bidMemberIds.length; idx += 1) {
+          await pgExecute(
             `INSERT INTO member_dues (bid_month_id, bid_group_id, bid_member_id, customer_id, month_number, due_date, installment_paise, amount_paid_paise, status)
-             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)`,
-          ).run(
-            bidMonthId,
-            bgId,
-            bmId,
-            customerIds[idx],
-            dueDate,
-            calc.installmentPaise,
-            idx < 4 ? calc.installmentPaise : 0,
-            idx < 4 ? 'PAID' : 'OVERDUE',
+             VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8)`,
+            [
+              bidMonthId,
+              bgId,
+              bidMemberIds[idx],
+              customerIds[idx],
+              dueDate,
+              calc.installmentPaise,
+              idx < 4 ? calc.installmentPaise : 0,
+              idx < 4 ? 'PAID' : 'PENDING',
+            ],
+            client,
           );
-        });
-        // Record payout for month 1 winner
-        const maxPo2 = (db.prepare('SELECT COALESCE(MAX(id), 0) as m FROM payouts').get() as { m: number }).m;
-        db.prepare(
-          `INSERT INTO payouts (payout_code, chit_category, customer_id, bid_month_id, month_number, payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by, is_demo)
-           VALUES (?, 'BID', ?, ?, 1, ?, '2026-09-07', 'BANK_TRANSFER', 'DEMO-NEFT-BD01', 'PAID', 'Demo Month 1 Bid Chit Winner Payout', ?, 1)`,
-        ).run(`PAYOUT-BD-${String(maxPo2 + 1).padStart(5, '0')}`, customerIds[3], bidMonthId, calc.payoutPaise, actorUserId);
+        }
+        const poId2 = await nextPgSequenceId('payouts', 'id', client);
+        await pgExecute(
+          `INSERT INTO payouts (id, payout_code, chit_category, customer_id, bid_month_id, month_number, payout_amount_paise, payout_date, payment_method, transaction_ref, status, notes, recorded_by, is_demo)
+           VALUES ($1, $2, 'BID', $3, $4, 1, $5, '2026-09-07', 'BANK_TRANSFER', 'DEMO-NEFT-BD01', 'PAID', 'Demo Month 1 Bid Chit Winner Payout', $6, TRUE)`,
+          [poId2, `PAYOUT-BD-${String(poId2).padStart(5, '0')}`, customerIds[3], bidMonthId, calc.payoutPaise, actorUserId],
+          client,
+        );
       } else if (m === 2) {
         const calc = calculateBidMonth({
           scheme: scheme3L,
           monthNumber: 2,
           memberCount: 20,
         });
-        const bmMonth = db
-          .prepare(
-            `INSERT INTO bid_month (bid_group_id, month_number, due_date, auction_date, is_reserved, installment_paise, status, snapshot_json, finalized_by, finalized_at)
-             VALUES (?, 2, ?, '2026-10-05', 1, ?, 'FINALIZED', ?, ?, datetime('now'))`,
-          )
-          .run(bgId, dueDate, calc.installmentPaise, JSON.stringify(calc), actorUserId);
-        const bidMonthId = Number(bmMonth.lastInsertRowid);
-        bidMemberIds.forEach((bmId, idx) => {
-          db.prepare(
+        const bmMonth = await pgQueryOne<{ id: number }>(
+          `INSERT INTO bid_month (bid_group_id, month_number, due_date, auction_date, is_reserved, installment_paise, status, snapshot_json, finalized_by, finalized_at)
+           VALUES ($1, 2, $2, '2026-10-05', TRUE, $3, 'FINALIZED', $4::jsonb, $5, NOW())
+           RETURNING id`,
+          [bgId, dueDate, calc.installmentPaise, JSON.stringify(calc), actorUserId],
+          client,
+        );
+        const bidMonthId = bmMonth!.id;
+        for (let idx = 0; idx < bidMemberIds.length; idx += 1) {
+          await pgExecute(
             `INSERT INTO member_dues (bid_month_id, bid_group_id, bid_member_id, customer_id, month_number, due_date, installment_paise, amount_paid_paise, status)
-             VALUES (?, ?, ?, ?, 2, ?, ?, 0, 'COMPANY_RESERVED')`,
-          ).run(bidMonthId, bgId, bmId, customerIds[idx], dueDate, calc.installmentPaise);
-        });
+             VALUES ($1, $2, $3, $4, 2, $5, $6, 0, 'COMPANY_RESERVED')`,
+            [bidMonthId, bgId, bidMemberIds[idx], customerIds[idx], dueDate, calc.installmentPaise],
+            client,
+          );
+        }
       } else {
-        db.prepare(
+        await pgExecute(
           `INSERT INTO bid_month (bid_group_id, month_number, due_date, is_reserved, installment_paise, status)
-           VALUES (?, ?, ?, ?, ?, 'PENDING')`,
-        ).run(bgId, m, dueDate, isReserved ? 1 : 0, scheme3L.baseInstallmentPaise);
+           VALUES ($1, $2, $3, $4, $5, 'PENDING')`,
+          [bgId, m, dueDate, isReserved, scheme3L.baseInstallmentPaise],
+          client,
+        );
       }
     }
 
-    db.prepare(
+    await pgExecute(
       `INSERT INTO notifications (type, title, message, severity)
        VALUES ('SYSTEM', 'Demo Dataset Loaded', 'Sample customers, Fixed Chit Series A & B, and Bid Chit ₹3L records have been loaded for testing.', 'INFO')`,
-    ).run();
+      [],
+      client,
+    );
 
     return { created: true, message: 'Sample demo data loaded successfully.' };
   });
 }
 
-export function clearDemoData(): { cleared: boolean } {
-  return runInTransaction(() => {
-    db.prepare(`DELETE FROM receipts WHERE payment_id IN (SELECT id FROM payments WHERE is_demo = 1)`).run();
-    db.prepare(`DELETE FROM payments WHERE is_demo = 1`).run();
-    db.prepare(`DELETE FROM payouts WHERE is_demo = 1`).run();
-    db.prepare(`DELETE FROM member_dues WHERE bid_group_id IN (SELECT id FROM bid_group WHERE is_demo = 1)`).run();
-    db.prepare(`DELETE FROM bid_month WHERE bid_group_id IN (SELECT id FROM bid_group WHERE is_demo = 1)`).run();
-    db.prepare(`DELETE FROM bid_members WHERE is_demo = 1`).run();
-    db.prepare(`DELETE FROM bid_group WHERE is_demo = 1`).run();
-    db.prepare(`DELETE FROM fixed_dues WHERE fixed_customer_id IN (SELECT id FROM fixed_customers WHERE is_demo = 1)`).run();
-    db.prepare(`DELETE FROM fixed_customers WHERE is_demo = 1`).run();
-    db.prepare(`DELETE FROM fixed_groups WHERE is_demo = 1`).run();
-    db.prepare(`DELETE FROM customers WHERE is_demo = 1`).run();
+export async function clearDemoData(): Promise<{ cleared: boolean }> {
+  return runPgTransaction(async (client) => {
+    await pgExecute(`DELETE FROM receipts WHERE payment_id IN (SELECT id FROM payments WHERE is_demo = TRUE)`, [], client);
+    await pgExecute(`DELETE FROM payments WHERE is_demo = TRUE`, [], client);
+    await pgExecute(`DELETE FROM payouts WHERE is_demo = TRUE`, [], client);
+    await pgExecute(`DELETE FROM member_dues WHERE bid_group_id IN (SELECT id FROM bid_group WHERE is_demo = TRUE)`, [], client);
+    await pgExecute(`DELETE FROM bid_month WHERE bid_group_id IN (SELECT id FROM bid_group WHERE is_demo = TRUE)`, [], client);
+    await pgExecute(`DELETE FROM bid_members WHERE is_demo = TRUE`, [], client);
+    await pgExecute(`DELETE FROM bid_group WHERE is_demo = TRUE`, [], client);
+    await pgExecute(`DELETE FROM fixed_dues WHERE fixed_customer_id IN (SELECT id FROM fixed_customers WHERE is_demo = TRUE)`, [], client);
+    await pgExecute(`DELETE FROM fixed_customers WHERE is_demo = TRUE`, [], client);
+    await pgExecute(`DELETE FROM fixed_groups WHERE is_demo = TRUE`, [], client);
+    await pgExecute(`DELETE FROM customers WHERE is_demo = TRUE`, [], client);
     return { cleared: true };
   });
 }

@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { businessNow } from '@shared/businessDate';
+import { BillButton } from '@/components/BillButton';
+import { receiptPayload } from '@/lib/installmentReceipt';
+import { PaymentLabel, installmentStatus } from '@/components/PaymentStatusFilter';
+import { t as tr } from '@/lib/language';
+import { reminder } from '@shared/reminders';
+import { isTamil } from '@/lib/language';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   CheckCircle2,
   CreditCard,
@@ -10,7 +17,6 @@ import {
 } from 'lucide-react';
 import { api } from '@/lib/api';
 import {
-  Badge,
   Button,
   Card,
   CurrencyText,
@@ -25,26 +31,9 @@ import {
 } from '@/components/ui/Primitives';
 import { useAuth } from '@/context/AuthContext';
 import { formatINR } from '@shared/money';
-import { downloadReceiptPdf } from '@/lib/pdfGenerator';
+import { downloadReceiptPdf, type HistoryRow } from '@/lib/pdfGenerator';
 
-interface OpenDueRow {
-  chit_category: 'FIXED' | 'BID';
-  due_id: number;
-  membership_id: number;
-  membership_code: string;
-  group_name: string;
-  series_code: string;
-  month_number: number;
-  due_date: string;
-  installment_paise: number;
-  amount_paid_paise: number;
-  balance_paise: number;
-  status: string;
-  customer_id: number;
-  customer_name: string;
-  customer_code: string;
-  customer_mobile: string;
-}
+import { customerDues, dueKey, type OpenDueRow, type DueOption } from '@/lib/paymentDues';
 
 interface PaymentRow {
   id: number;
@@ -76,7 +65,7 @@ interface ReceiptListRow {
   group_name: string;
   month_number: number;
   amount_paise: number;
-  remaining_outstanding_paise: number;
+  remaining_months: number;
   payment_method: string;
   transaction_ref: string | null;
   issued_date: string;
@@ -84,7 +73,12 @@ interface ReceiptListRow {
 }
 
 interface ReceiptDetailResponse {
-  receipt: ReceiptListRow & { customer_mobile: string; customer_address: string };
+  history?: HistoryRow[];
+  receipt: ReceiptListRow & {
+    customer_mobile: string;
+    customer_address: string;
+    membership_code?: string | null;
+  };
   company: {
     company_name: string;
     company_logo_url: string | null;
@@ -108,7 +102,7 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
   const [categoryFilter, setCategoryFilter] = useState('ALL');
 
   // Record Payment Modal
-  const [selectedDue, setSelectedDue] = useState<OpenDueRow | null>(null);
+  const [selectedDue, setSelectedDue] = useState<DueOption | null>(null);
   const [amountRupees, setAmountRupees] = useState('');
   const [method, setMethod] = useState<'UPI' | 'CASH' | 'BANK_TRANSFER' | 'CHEQUE' | 'OTHER'>('UPI');
   const [payStatus, setPayStatus] = useState<'COMPLETED' | 'PENDING_VERIFICATION'>('COMPLETED');
@@ -133,13 +127,14 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
       if (categoryFilter !== 'ALL') qs.set('category', categoryFilter);
 
       const [duesRes, payRes] = await Promise.all([
-        api.get<{ dues: OpenDueRow[] }>('/api/payments/dues/open'),
+        api.get<{ dues: OpenDueRow[]; directWhatsApp?: boolean }>('/api/payments/dues/open'),
         api.get<{ payments: PaymentRow[] }>(`/api/payments?${qs.toString()}`),
       ]);
       setOpenDues(duesRes.dues);
+      setDirect(Boolean(duesRes.directWhatsApp));
       setPayments(payRes.payments);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load payments');
+      setError(err instanceof Error ? err.message : tr("Failed to load payments"));
     } finally {
       setLoading(false);
     }
@@ -149,7 +144,7 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
     void loadData();
   }, [loadData]);
 
-  const openCollectModal = (due: OpenDueRow) => {
+  const openCollectModal = (due: DueOption) => {
     setSelectedDue(due);
     setAmountRupees(String(due.balance_paise / 100));
     setMethod('UPI');
@@ -181,7 +176,7 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
       setSelectedDue(null);
       await loadData();
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Payment failed');
+      setFormError(err instanceof Error ? err.message : tr("Payment failed"));
     } finally {
       setSaving(false);
     }
@@ -192,7 +187,7 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
       await api.patch(`/api/payments/${id}/verify`);
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Verification failed');
+      setError(err instanceof Error ? err.message : tr("Verification failed"));
     }
   };
 
@@ -206,104 +201,141 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
       setReverseReason('');
       await loadData();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Reversal failed');
+      setError(err instanceof Error ? err.message : tr("Reversal failed"));
     } finally {
       setReversing(false);
     }
   };
 
-  const dueCols: ColumnDef<OpenDueRow>[] = [
+  const [direct, setDirect] = useState(false);
+  const [target, setTarget] = useState<OpenDueRow | null>(null);
+  const [sending, setSending] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [confirmed, setConfirmed] = useState(false);
+  const draft = target && reminder(target, isTamil());
+  async function send() {
+    if (!target || !direct || sending || !confirmed) return;
+    setSending(true);
+    try {
+      await api.post('/api/payments/reminders', { category: target.chit_category, id: target.due_id,
+        customer: target.customer_id, balance: target.balance_paise, mobile: target.customer_mobile,
+        tamil: isTamil(), consent: confirmed });
+      setSent(true);
+      setNotice("WhatsApp accepted the reminder.");
+      setConfirmed(false);
+    } catch (err) { setNotice(err instanceof Error ? err.message : tr("Sending failed")); }
+    finally { setSending(false); }
+  }
+  const [dueSearch, setDueSearch] = useState('');
+  const [selections, setSelections] = useState<Record<number, string>>({});
+  const rows = useMemo(() => customerDues(openDues, dueSearch, selections), [openDues, dueSearch, selections]);
+  const dueCols: ColumnDef<(typeof rows)[number]>[] = [
     {
       key: 'customer',
-      header: 'Customer',
+      header: tr("Customer"),
       sortValue: (r) => r.customer_name,
       render: (r) => (
         <div>
           <div className="font-semibold text-[#182230]">{r.customer_name}</div>
-          <div className="text-[11px] text-[#758195]">{r.customer_code} · {r.customer_mobile}</div>
+          <div className="text-[11px] text-[#758195]">{r.customer_code}</div>
         </div>
       ),
     },
     {
       key: 'group',
-      header: 'Chit Group',
-      render: (r) => (
-        <div>
-          <div className="font-medium">{r.group_name}</div>
-          <div className="text-[11px] text-[#758195]">
-            <Badge tone={r.chit_category === 'FIXED' ? 'navy' : 'info'}>{r.chit_category}</Badge> · Month {r.month_number}
-          </div>
-        </div>
+      header: tr("Group & month"),
+      render: (r) => r.options.length === 1 ? (
+        <span>{r.group_name} {tr("· Month")} {r.month_number}</span>
+      ) : (
+        <select
+          aria-label={`Installment for ${r.customer_name} (${r.customer_code})`}
+          className="max-w-64 rounded-md border border-[#CBD5E1] bg-white px-2 py-1.5 text-xs"
+          value={dueKey(r)}
+          onChange={(e) => {
+            const key = e.target.value;
+            setSelections((prev) => ({ ...prev, [r.customer_id]: key }));
+          }}
+        >
+          {r.options.map((due) => (
+            <option key={dueKey(due)} value={dueKey(due)}>
+              {tr("Month")} {due.month_number} · {due.group_name}
+              {due.showMembership ? ' · ' + due.membership_code : ''}
+            </option>
+          ))}
+        </select>
       ),
     },
-    { key: 'due', header: 'Due Date', sortValue: (r) => r.due_date, render: (r) => r.due_date },
-    {
-      key: 'inst',
-      header: 'Installment',
-      align: 'right',
-      render: (r) => <CurrencyText paise={r.installment_paise} />,
-    },
+    { key: 'due', header: tr("Due date"), sortValue: (r) => r.due_date, render: (r) => r.due_date },
     {
       key: 'bal',
-      header: 'Balance Due',
+      header: tr("Balance due"),
       align: 'right',
       sortValue: (r) => r.balance_paise,
       render: (r) => <CurrencyText paise={r.balance_paise} className="font-bold text-[#D94B4B]" />,
     },
-    { key: 'status', header: 'Status', render: (r) => statusBadge(r.status) },
+    { key: 'status', header: tr("Status"), render: (r) => <PaymentLabel status={installmentStatus(r.balance_paise, r.amount_paid_paise)} balance={r.balance_paise}/> },
     {
       key: 'act',
-      header: 'Action',
+      header: tr("Action"),
       align: 'right',
       render: (r) =>
         hasPermission('payments.record') ? (
-          <Button size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => openCollectModal(r)}>
-            Collect
+          <div className="flex justify-end gap-2">
+          <BillButton category={r.chit_category} dueId={r.due_id}/>
+                  <Button size="sm" icon={<Plus className="w-3.5 h-3.5" />} onClick={() => openCollectModal(r)}>
+            {tr("Collect")}
           </Button>
+          <Button size="sm" variant="secondary" disabled={Boolean(r.awaiting_verification)}
+            title={r.awaiting_verification ? tr('Check the payment first') : tr('WhatsApp reminder')}
+            onClick={() => { setSent(false); setNotice(''); setConfirmed(false); setTarget(r); }}>
+            WhatsApp
+          </Button>
+          </div>
         ) : null,
     },
   ];
 
   const paymentCols: ColumnDef<PaymentRow>[] = [
-    { key: 'code', header: 'Payment ID', render: (r) => <span className="font-semibold">{r.payment_code}</span> },
+    { key: 'code', header: tr("Payment ID"), render: (r) => <span className="font-semibold">{r.payment_code}</span> },
     {
       key: 'customer',
-      header: 'Customer',
+      header: tr("Customer"),
       render: (r) => (
         <div>
           <div className="font-semibold">{r.customer_name}</div>
-          <div className="text-[11px] text-[#758195]">{r.group_name || r.chit_category} · M{r.month_number}</div>
+          <div className="text-[11px] text-[#758195]">{r.group_name || r.chit_category} {tr("· M")}{r.month_number}</div>
         </div>
       ),
     },
-    { key: 'date', header: 'Date', sortValue: (r) => r.payment_date, render: (r) => r.payment_date },
+    { key: 'date', header: tr("Date"), sortValue: (r) => r.payment_date, render: (r) => r.payment_date },
     {
       key: 'method',
-      header: 'Method',
+      header: tr("Method"),
       render: (r) => (
         <div>
-          <span className="font-medium">{r.payment_method.replace('_', ' ')}</span>
+          <span className="font-medium">{tr(r.payment_method.replace('_', ' '))}</span>
           {r.transaction_ref && <div className="text-[10px] text-[#758195]">{r.transaction_ref}</div>}
         </div>
       ),
     },
     {
       key: 'amount',
-      header: 'Amount',
+      header: tr("Amount"),
       align: 'right',
       sortValue: (r) => r.amount_paise,
       render: (r) => <CurrencyText paise={r.amount_paise} className="font-bold text-[#16865C]" />,
     },
-    { key: 'status', header: 'Status', render: (r) => statusBadge(r.payment_status) },
+    { key: 'status', header: tr("Status"), render: (r) => statusBadge(r.payment_status) },
     {
       key: 'actions',
-      header: 'Actions',
+      header: tr("Actions"),
       align: 'right',
       render: (r) => (
         <div className="inline-flex items-center gap-1">
           {r.receipt_id && onViewReceipt && (
             <Button size="sm" variant="ghost" onClick={() => onViewReceipt(r.receipt_id!)}>
-              Receipt
+              {tr("Receipt")}
             </Button>
           )}
           {r.payment_status === 'PENDING_VERIFICATION' && hasPermission('payments.verify') && (
@@ -313,14 +345,14 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
               icon={<CheckCircle2 className="w-3.5 h-3.5 text-[#16865C]" />}
               onClick={() => handleVerifyPayment(r.id)}
             >
-              Verify
+              {tr("Verify")}
             </Button>
           )}
           {r.payment_status !== 'REVERSED' && hasPermission('payments.reverse') && (
             <Button
               size="sm"
               variant="ghost"
-              title="Reverse Payment"
+              title={tr("Reverse Payment")}
               onClick={() => {
                 setReverseId(r.id);
                 setReverseReason('');
@@ -336,20 +368,14 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-bold text-[#182230]">Payments & Collections</h2>
-          <p className="text-xs text-[#758195]">
-            Record full or partial installments, verify cheque/bank entries, and issue automatic receipts.
-          </p>
-        </div>
-        {openDues.length > 0 && hasPermission('payments.record') && (
+      <div className="flex flex-col sm:flex-row sm:items-center justify-end empty:hidden gap-3">
+        {tab === 'dues' && rows.length === 1 && hasPermission('payments.record') && (
           <Button
             size="sm"
             icon={<CreditCard className="w-4 h-4" />}
-            onClick={() => openCollectModal(openDues[0])}
+            onClick={() => openCollectModal(rows[0])}
           >
-            Quick Record Payment
+            {tr("Record payment")}
           </Button>
         )}
       </div>
@@ -360,22 +386,26 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
             active={tab}
             onChange={setTab}
             tabs={[
-              { id: 'dues', label: 'Open & Overdue Dues', count: openDues.length },
-              { id: 'history', label: 'Payment History', count: payments.length },
+              { id: 'dues', label: tr("Customers with dues"), count: new Set(openDues.map((due) => due.customer_id)).size },
+              { id: 'history', label: tr("Payment History"), count: payments.length },
             ]}
           />
         </div>
         <div className="p-4">
           {tab === 'dues' ? (
             <DataTable
-              rows={openDues}
+              key="customer-dues"
+              rows={rows}
+              searchValue={dueSearch}
+              onSearchChange={setDueSearch}
+              searchPlaceholder={tr("Search name, ID, phone or group")}
               columns={dueCols}
-              keyExtractor={(r) => `${r.chit_category}-${r.due_id}`}
+              keyExtractor={(r) => String(r.customer_id)}
               loading={loading}
               error={error}
               onRetry={loadData}
-              emptyTitle="No open dues"
-              emptyDescription="All scheduled dues across Fixed and Bid chits have been settled."
+              emptyTitle={dueSearch.trim() ? tr("No matching customers") : tr("No open dues")}
+              emptyDescription={dueSearch.trim() ? tr("Try another name, ID, phone or group.") : tr("All installments are settled.")}
             />
           ) : (
             <DataTable
@@ -392,47 +422,64 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
                     onChange={(e) => setCategoryFilter(e.target.value)}
                     className="px-2.5 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded-md"
                   >
-                    <option value="ALL">All Types</option>
-                    <option value="FIXED">Fixed Chit</option>
-                    <option value="BID">Bid Chit</option>
+                    <option value="ALL">{tr("All Types")}</option>
+                    <option value="FIXED">{tr("Fixed Chit")}</option>
+                    <option value="BID">{tr("Bid Chit")}</option>
                   </select>
                   <select
                     value={methodFilter}
                     onChange={(e) => setMethodFilter(e.target.value)}
                     className="px-2.5 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded-md"
                   >
-                    <option value="ALL">All Methods</option>
-                    <option value="CASH">Cash</option>
+                    <option value="ALL">{tr("All Methods")}</option>
+                    <option value="CASH">{tr("Cash")}</option>
                     <option value="UPI">UPI</option>
-                    <option value="BANK_TRANSFER">Bank Transfer</option>
-                    <option value="CHEQUE">Cheque</option>
+                    <option value="BANK_TRANSFER">{tr("Bank Transfer")}</option>
+                    <option value="CHEQUE">{tr("Cheque")}</option>
                   </select>
                   <select
                     value={statusFilter}
                     onChange={(e) => setStatusFilter(e.target.value)}
                     className="px-2.5 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded-md"
                   >
-                    <option value="ALL">All Statuses</option>
-                    <option value="COMPLETED">Completed</option>
-                    <option value="PENDING_VERIFICATION">Pending Verification</option>
-                    <option value="REVERSED">Reversed</option>
+                    <option value="ALL">{tr("Transaction status")}</option>
+                    <option value="COMPLETED">{tr("Completed")}</option>
+                    <option value="PENDING_VERIFICATION">{tr("Pending Verification")}</option>
+                    <option value="REVERSED">{tr("Reversed")}</option>
                   </select>
                 </>
               }
-              emptyTitle="No payments recorded"
+              emptyTitle={tr("No payments recorded")}
             />
           )}
         </div>
       </Card>
 
+      <Modal open={!!target} onClose={() => { if (!sending) setTarget(null); }} title={tr("WhatsApp reminder")}>
+        {target && draft && <div className="space-y-4 p-5 text-sm">
+          <strong>{target.customer_name} · {target.customer_mobile}</strong>
+          {!draft.url ? <p role="alert">{tr("Check the customer’s mobile number.")}</p> : <>
+            <p className="bg-emerald-50 rounded-lg p-4">{draft.text}</p>
+            {direct && !sent ? <>
+              <label className="flex gap-2"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)} />
+                {tr("Customer agreed to WhatsApp reminders")}
+              </label>
+              <Button disabled={!confirmed || sending} onClick={send}>{tr("Send via WhatsApp")}</Button>
+            </> : direct ? null : <a href={draft.url} target="_blank" rel="noopener noreferrer" className="inline-block rounded-lg bg-emerald-700 px-4 py-2 text-white">
+              {tr('Open WhatsApp and tap Send')}
+            </a>}
+          </>}
+          {notice && <p role="status">{tr(notice)}</p>}
+        </div>}
+      </Modal>
       {/* Collect Payment Modal */}
       <Modal
         open={Boolean(selectedDue)}
         onClose={() => setSelectedDue(null)}
-        title="Record Installment Payment"
+        title={tr("Record payment")}
         subtitle={
           selectedDue
-            ? `${selectedDue.customer_name} · ${selectedDue.group_name} · Month ${selectedDue.month_number}`
+            ? `${selectedDue.customer_name} (${selectedDue.customer_code}) · ${selectedDue.group_name} · ${tr('Month')} ${selectedDue.month_number}${selectedDue.showMembership ? ' · ' + selectedDue.membership_code : ''}`
             : undefined
         }
         size="md"
@@ -442,22 +489,22 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
             {formError && <ErrorBanner message={formError} />}
             <div className="p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] grid grid-cols-3 gap-2 text-xs">
               <div>
-                <span className="text-[#758195]">Installment</span>
+                <span className="text-[#758195]">{tr("Installment")}</span>
                 <div className="font-semibold"><CurrencyText paise={selectedDue.installment_paise} /></div>
               </div>
               <div>
-                <span className="text-[#758195]">Already Paid</span>
+                <span className="text-[#758195]">{tr("Already Paid")}</span>
                 <div className="font-semibold text-[#16865C]"><CurrencyText paise={selectedDue.amount_paid_paise} /></div>
               </div>
               <div>
-                <span className="text-[#758195]">Open Balance</span>
+                <span className="text-[#758195]">{tr("Open Balance")}</span>
                 <div className="font-bold text-[#D94B4B]"><CurrencyText paise={selectedDue.balance_paise} /></div>
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <InputField
-                label="Payment Amount (INR)"
+                label={tr("Amount (₹)")}
                 type="number"
                 step="1"
                 min="1"
@@ -465,54 +512,53 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
                 required
                 value={amountRupees}
                 onChange={(e) => setAmountRupees(e.target.value)}
-                hint={`Supports partial or full payment up to ${formatINR(selectedDue.balance_paise)}`}
               />
               <InputField
-                label="Payment Date"
+                label={tr("Payment Date")}
                 type="date"
                 required
                 value={payDate}
                 onChange={(e) => setPayDate(e.target.value)}
               />
               <SelectField
-                label="Payment Method"
+                label={tr("Payment Method")}
                 value={method}
                 onChange={(e) => setMethod(e.target.value as typeof method)}
               >
                 <option value="UPI">UPI</option>
-                <option value="CASH">Cash</option>
-                <option value="BANK_TRANSFER">Bank Transfer</option>
-                <option value="CHEQUE">Cheque</option>
-                <option value="OTHER">Other</option>
+                <option value="CASH">{tr("Cash")}</option>
+                <option value="BANK_TRANSFER">{tr("Bank Transfer")}</option>
+                <option value="CHEQUE">{tr("Cheque")}</option>
+                <option value="OTHER">{tr("Other")}</option>
               </SelectField>
               <SelectField
-                label="Payment Status"
+                label={tr("Transaction status")}
                 value={payStatus}
                 onChange={(e) => setPayStatus(e.target.value as typeof payStatus)}
               >
-                <option value="COMPLETED">Completed (Issue Receipt Immediately)</option>
-                <option value="PENDING_VERIFICATION">Pending Verification (Cheque / Manual Check)</option>
+                <option value="COMPLETED">{tr("Paid · Issue receipt")}</option>
+                <option value="PENDING_VERIFICATION">{tr("Waiting for verification")}</option>
               </SelectField>
             </div>
 
             <InputField
-              label="Transaction Reference"
+              label={tr("Transaction Reference")}
               value={txRef}
               onChange={(e) => setTxRef(e.target.value)}
-              placeholder="UTR / UPI Ref / Cheque Number (duplicate refs prevented)"
+              placeholder={tr("UTR, UPI reference or cheque number")}
             />
             <InputField
-              label="Notes (Optional)"
+              label={tr("Notes (Optional)")}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="Additional remarks"
+              placeholder={tr("Additional remarks")}
             />
             <div className="flex justify-end gap-2 pt-2">
               <Button type="button" variant="secondary" onClick={() => setSelectedDue(null)}>
-                Cancel
+                {tr("Cancel")}
               </Button>
-              <Button type="submit" loading={saving}>
-                Confirm Payment
+              <Button type="submit" icon={<CheckCircle2 size={16} />} loading={saving}>
+                {tr("Confirm Payment")}
               </Button>
             </div>
           </form>
@@ -523,25 +569,25 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
       <Modal
         open={Boolean(reverseId)}
         onClose={() => setReverseId(null)}
-        title="Reverse Payment Record"
-        subtitle="Restores open balance on the customer's due and creates a permanent audit entry."
+        title={tr("Reverse payment")}
+        subtitle={tr("This adds the amount back to the unpaid balance. The reversal is recorded.")}
         size="sm"
       >
         <form onSubmit={handleReversePayment} className="space-y-3.5">
           <InputField
-            label="Reason for Reversal"
+            label={tr("Reason for Reversal")}
             required
             minLength={5}
             value={reverseReason}
             onChange={(e) => setReverseReason(e.target.value)}
-            placeholder="e.g. Cheque dishonored / Duplicate entry"
+            placeholder={tr("e.g. Cheque dishonored / Duplicate entry")}
           />
           <div className="flex justify-end gap-2">
             <Button type="button" variant="secondary" onClick={() => setReverseId(null)}>
-              Cancel
+              {tr("Cancel")}
             </Button>
-            <Button type="submit" variant="danger" loading={reversing}>
-              Confirm Reversal
+            <Button type="submit" icon={<RotateCcw size={16} />} variant="danger" loading={reversing}>
+              {tr("Confirm Reversal")}
             </Button>
           </div>
         </form>
@@ -554,6 +600,10 @@ export function PaymentsPage({ onViewReceipt }: { onViewReceipt?: (receiptId: nu
 // RECEIPTS PAGE
 // ==========================================
 export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number | null }) {
+  const { hasPermission } = useAuth();
+  const [section, setSection] = useState<'bills' | 'receipts'>('receipts');
+  const [billMonth, setBillMonth] = useState(() => businessNow().date.slice(0, 7));
+  const [dues, setDues] = useState<OpenDueRow[]>([]);
   const [receipts, setReceipts] = useState<ReceiptListRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -564,16 +614,21 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
     setLoading(true);
     setError(null);
     try {
+      if (section === 'bills') {
+        const result = await api.get<{ dues: OpenDueRow[] }>('/api/payments/dues/open');
+        setDues(result.dues);
+        return;
+      }
       const res = await api.get<{ receipts: ReceiptListRow[] }>(
         `/api/payments/receipts?search=${encodeURIComponent(search)}`,
       );
       setReceipts(res.receipts);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load receipts');
+      setError(err instanceof Error ? err.message : tr("Failed to load receipts"));
     } finally {
       setLoading(false);
     }
-  }, [search]);
+  }, [search, section]);
 
   useEffect(() => {
     void loadReceipts();
@@ -584,7 +639,7 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
       const res = await api.get<ReceiptDetailResponse>(`/api/payments/receipts/${id}`);
       setDetail(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load receipt');
+      setError(err instanceof Error ? err.message : tr("Failed to load receipt"));
     }
   }, []);
 
@@ -593,38 +648,33 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
   }, [initialReceiptId, openReceipt]);
 
   const handleDownloadPdf = (d: ReceiptDetailResponse) => {
-    downloadReceiptPdf({
-      receiptNumber: d.receipt.receipt_number,
-      companyName: d.company.company_name,
-      companyAddress: d.company.address,
-      companyPhone: d.company.phone,
-      companyEmail: d.company.email,
-      customerName: d.receipt.customer_name,
-      customerCode: d.receipt.customer_code,
-      customerMobile: d.receipt.customer_mobile,
-      groupName: d.receipt.group_name,
-      chitCategory: d.receipt.chit_category,
-      monthNumber: d.receipt.month_number,
-      issuedDate: d.receipt.issued_date,
-      amountPaise: d.receipt.amount_paise,
-      remainingOutstandingPaise: d.receipt.remaining_outstanding_paise,
-      paymentMethod: d.receipt.payment_method,
-      transactionRef: d.receipt.transaction_ref,
-      footerNote: d.company.receipt_footer_note,
-    });
+    downloadReceiptPdf(receiptPayload(d));
   };
 
   return (
     <div className="space-y-5">
-      <div>
-        <h2 className="text-base font-bold text-[#182230]">Payment Receipts</h2>
-        <p className="text-xs text-[#758195]">
-          Search, preview, print, and download official PDF payment receipts.
-        </p>
-      </div>
 
-      <DataTable
-        rows={receipts}
+      {hasPermission('payments.view') && <Tabs
+        tabs={[{ id: 'receipts', label: tr('Payment receipts') }, { id: 'bills', label: tr('Monthly bills') }]}
+        active={section} onChange={id => { setSearch(''); setSection(id as 'bills' | 'receipts'); }}
+      />}
+      {section === 'bills' ? <DataTable key="monthly-bills"
+        rows={dues.filter(d => d.due_date.startsWith(billMonth) && d.balance_paise > 0)}
+        keyExtractor={dueKey} loading={loading} error={error} onRetry={loadReceipts}
+        searchPlaceholder={tr('Search by customer or group')}
+        filterSlot={<InputField type="month" label={tr('Payment month')} required value={billMonth}
+          onChange={e => setBillMonth(e.target.value || businessNow().date.slice(0, 7))}/>}
+        columns={[
+          { key: 'customer', header: tr('Customer'), render: d => d.customer_name },
+          { key: 'group', header: tr('Chit Group'), render: d => d.group_name + ' / ' + d.membership_code },
+          { key: 'month', header: tr('Month'), render: d => d.month_number },
+          { key: 'status', header: tr('Status'), render: () => statusBadge('UNPAID') },
+          { key: 'balance', header: tr('This month'), render: d => <CurrencyText paise={d.balance_paise}/> },
+          { key: 'bill', header: tr('Bill'), render: d => <BillButton category={d.chit_category} dueId={d.due_id}/> },
+        ]}
+        emptyTitle={tr('No unpaid bills this month')}
+      /> : <DataTable
+        key="receipts" rows={receipts}
         keyExtractor={(r) => r.id}
         loading={loading}
         error={error}
@@ -633,38 +683,37 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
         onSearchChange={setSearch}
         searchPlaceholder="Search by receipt #, customer, or group..."
         columns={[
-          { key: 'num', header: 'Receipt #', render: (r) => <span className="font-semibold text-[#14243A]">{r.receipt_number}</span> },
-          { key: 'cust', header: 'Customer', render: (r) => `${r.customer_name} (${r.customer_code})` },
-          { key: 'grp', header: 'Chit Group', render: (r) => `${r.group_name} (${r.chit_category} M${r.month_number})` },
-          { key: 'date', header: 'Date', render: (r) => r.issued_date },
-          { key: 'method', header: 'Method', render: (r) => r.payment_method.replace('_', ' ') },
+          { key: 'num', header: tr('Receipt #'), render: (r) => <span className="font-semibold text-[#14243A]">{r.receipt_number}</span> },
+          { key: 'cust', header: tr("Customer"), render: (r) => `${r.customer_name} (${r.customer_code})` },
+          { key: 'grp', header: tr("Chit Group"), render: (r) => `${r.group_name} (${r.chit_category} M${r.month_number})` },
+          { key: 'date', header: tr("Date"), render: (r) => r.issued_date },
+          { key: 'method', header: tr("Method"), render: (r) => tr(r.payment_method.replace('_', ' ')) },
           {
             key: 'amt',
-            header: 'Amount',
+            header: tr("Amount"),
             align: 'right',
             render: (r) => <CurrencyText paise={r.amount_paise} className="font-bold text-[#16865C]" />,
           },
-          { key: 'status', header: 'Status', render: (r) => statusBadge(r.payment_status) },
+          { key: 'status', header: tr("Status"), render: (r) => statusBadge(r.payment_status) },
           {
             key: 'act',
-            header: 'Actions',
+            header: tr("Actions"),
             align: 'right',
             render: (r) => (
               <Button size="sm" variant="secondary" icon={<Eye className="w-3.5 h-3.5" />} onClick={() => openReceipt(r.id)}>
-                View / PDF
+                {tr("View / PDF")}
               </Button>
             ),
           },
         ]}
-        emptyTitle="No receipts generated yet"
-        emptyDescription="Receipts are generated automatically whenever a completed payment is recorded."
-      />
+        emptyTitle={tr("No receipts generated yet")}
+      />}
 
       {/* Professional Receipt Modal */}
       <Modal
         open={Boolean(detail)}
         onClose={() => setDetail(null)}
-        title={detail ? `Official Receipt — ${detail.receipt.receipt_number}` : ''}
+        title={detail ? `${tr('Payment Receipt')} — ${detail.receipt.receipt_number}` : ''}
         size="lg"
       >
         {detail && (
@@ -676,14 +725,14 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
                 icon={<Printer className="w-3.5 h-3.5" />}
                 onClick={() => window.print()}
               >
-                Print Receipt
+                {tr("Print Receipt")}
               </Button>
               <Button
                 size="sm"
                 icon={<Download className="w-3.5 h-3.5" />}
                 onClick={() => handleDownloadPdf(detail)}
               >
-                Download PDF
+                {tr("Download PDF")}
               </Button>
             </div>
 
@@ -694,12 +743,12 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
                   {detail.company.company_logo_url ? (
                     <img
                       src={detail.company.company_logo_url}
-                      alt="Logo"
+                      alt={tr("Logo")}
                       className="w-11 h-11 rounded bg-white object-contain p-1"
                     />
                   ) : (
                     <div className="w-11 h-11 rounded bg-[#3676B8] flex items-center justify-center font-bold">
-                      CF
+                      AC
                     </div>
                   )}
                   <div>
@@ -712,10 +761,10 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
                 </div>
                 <div className="sm:text-right">
                   <div className="text-xs uppercase tracking-wider text-white/70 font-semibold">
-                    Payment Receipt
+                    {tr(detail.receipt.payment_status === 'REVERSED' ? 'Reversed receipt' : 'Payment Receipt')}
                   </div>
                   <div className="text-sm font-bold mt-0.5">{detail.receipt.receipt_number}</div>
-                  <div className="text-[11px] text-white/80">Date: {detail.receipt.issued_date}</div>
+                  <div className="text-[11px] text-white/80">{tr("Date:")} {detail.receipt.issued_date}</div>
                 </div>
               </div>
 
@@ -723,31 +772,31 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-[#F8FAFC] p-4 rounded-lg border border-[#E2E8F0]">
                   <div>
                     <div className="text-[10px] font-semibold uppercase text-[#758195]">
-                      Received From
+                      {tr("Received From")}
                     </div>
                     <div className="text-sm font-bold text-[#182230] mt-1">
                       {detail.receipt.customer_name}
                     </div>
                     <div className="text-[#475569] mt-0.5">
-                      Customer ID: <strong>{detail.receipt.customer_code}</strong>
+                      {tr("Customer ID:")} <strong>{detail.receipt.customer_code}</strong>
                     </div>
-                    <div className="text-[#475569]">Mobile: {detail.receipt.customer_mobile}</div>
+                    <div className="text-[#475569]">{tr("Mobile:")} {detail.receipt.customer_mobile}</div>
                   </div>
                   <div>
                     <div className="text-[10px] font-semibold uppercase text-[#758195]">
-                      Chit Details
+                      {tr("Chit Details")}
                     </div>
                     <div className="text-sm font-bold text-[#14243A] mt-1">
                       {detail.receipt.group_name}
                     </div>
                     <div className="text-[#475569] mt-0.5">
-                      Chit Type:{' '}
+                      {tr("Chit Type:")}{' '}
                       <strong>
-                        {detail.receipt.chit_category === 'FIXED' ? 'Fixed Chit' : 'Bid Chit'}
+                        {detail.receipt.chit_category === 'FIXED' ? tr("Fixed Chit") : tr("Bid Chit")}
                       </strong>
                     </div>
                     <div className="text-[#475569]">
-                      Installment Month: <strong>Month {detail.receipt.month_number}</strong>
+                      {tr("Installment Month:")} <strong>{tr("Month")} {detail.receipt.month_number}</strong>
                     </div>
                   </div>
                 </div>
@@ -755,18 +804,18 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
                 <table className="w-full border border-[#E2E8F0] text-xs">
                   <thead className="bg-[#244A73] text-white">
                     <tr>
-                      <th className="px-3 py-2 text-left">Description</th>
-                      <th className="px-3 py-2 text-left">Method</th>
-                      <th className="px-3 py-2 text-left">Transaction Ref</th>
-                      <th className="px-3 py-2 text-right">Amount Paid</th>
+                      <th className="px-3 py-2 text-left">{tr("Description")}</th>
+                      <th className="px-3 py-2 text-left">{tr("Method")}</th>
+                      <th className="px-3 py-2 text-left">{tr("Transaction Ref")}</th>
+                      <th className="px-3 py-2 text-right">{tr("Amount Paid")}</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr>
                       <td className="px-3 py-3">
-                        Chit Installment — Month {detail.receipt.month_number} ({detail.receipt.group_name})
+                        {tr("Chit Installment — Month")} {detail.receipt.month_number} ({detail.receipt.group_name})
                       </td>
-                      <td className="px-3 py-3">{detail.receipt.payment_method.replace('_', ' ')}</td>
+                      <td className="px-3 py-3">{tr(detail.receipt.payment_method.replace('_', ' '))}</td>
                       <td className="px-3 py-3">{detail.receipt.transaction_ref || '—'}</td>
                       <td className="px-3 py-3 text-right font-bold text-[#16865C]">
                         <CurrencyText paise={detail.receipt.amount_paise} />
@@ -781,23 +830,34 @@ export function ReceiptsPage({ initialReceiptId }: { initialReceiptId?: number |
                   </div>
                   <div className="w-full sm:w-64 bg-[#F4F6F9] p-3 rounded-lg space-y-1.5">
                     <div className="flex justify-between">
-                      <span className="text-[#758195]">Amount Paid:</span>
+                      <span className="text-[#758195]">{tr("Amount Paid:")}</span>
                       <span className="font-bold text-[#16865C]">
                         <CurrencyText paise={detail.receipt.amount_paise} />
                       </span>
                     </div>
                     <div className="flex justify-between border-t border-[#CBD5E1] pt-1.5">
-                      <span className="text-[#758195]">Remaining Balance:</span>
+                      <span className="text-[#758195]">{tr("Remaining months")}</span>
                       <span className="font-bold text-[#182230]">
-                        <CurrencyText paise={detail.receipt.remaining_outstanding_paise} />
+                        {detail.receipt.remaining_months}
                       </span>
                     </div>
                   </div>
                 </div>
 
+                <h4 className="mt-5 mb-2 font-semibold">{tr("Payment history")}</h4>
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-100"><tr><th>{tr("Month")}</th><th>{tr('Receipt #')} / {tr('Status')}</th><th>{tr("Date")}</th><th>{tr("Method")}</th><th>{tr("Amount")}</th></tr></thead>
+                  <tbody>{detail.history?.map(row => (
+                    <tr key={row.receipt_number ?? row.month_number} className="border-b border-slate-200">
+                      <td className="py-2">{row.month_number}</td><td>{row.payment_status === 'UNPAID' ? <strong className="text-red-700">{tr('Unpaid')}</strong> : row.receipt_number || tr('Not billed')}</td>
+                      <td>{row.payment_date || '—'}</td><td>{tr(row.payment_method?.replaceAll('_', ' ') || '—')}</td>
+                      <td>{row.payment_status === 'REVERSED' ? tr("Reversed") : row.amount_paise == null ? '—' : <CurrencyText paise={row.amount_paise} />}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
                 <div className="pt-8 flex justify-end">
                   <div className="w-48 border-t border-[#94A3B8] pt-1.5 text-center text-[11px] text-[#758195]">
-                    Authorized Signatory
+                    {tr("Authorized Signatory")}
                   </div>
                 </div>
               </div>

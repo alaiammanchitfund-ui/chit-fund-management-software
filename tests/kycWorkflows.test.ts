@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import type { Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
@@ -9,13 +6,13 @@ import {
   maskAadhaarNumber,
   maskPanNumber,
 } from '@shared/kycEngine';
+import { resetMockKycStorageForTests } from '../server/services/kycStorageService';
+import {
+  assertIsolatedTestDatabase,
+  resetSyntheticTestData,
+  shutdownTestDbPool,
+} from './helpers/pgTestHelper';
 
-const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'chitflow-kyc-test-'));
-const tempDbPath = path.join(tempDir, 'kyc-test.db');
-const tempStoragePath = path.join(tempDir, 'private_kyc');
-
-process.env.SQLITE_DB_PATH = tempDbPath;
-process.env.KYC_STORAGE_DIR = tempStoragePath;
 process.env.NODE_ENV = 'test';
 
 let server: Server;
@@ -71,6 +68,9 @@ async function uploadDoc(params: {
 }
 
 beforeAll(async () => {
+  assertIsolatedTestDatabase();
+  await resetSyntheticTestData();
+  resetMockKycStorageForTests();
   const mod = await import('../server/index');
   server = mod.app.listen(0);
   const addr = server.address() as { port: number };
@@ -121,9 +121,9 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  const dbMod = await import('../server/db/database');
-  dbMod.db.close();
-  fs.rmSync(tempDir, { recursive: true, force: true });
+  await resetSyntheticTestData();
+  resetMockKycStorageForTests();
+  await shutdownTestDbPool();
 });
 
 describe('KYC Pure Engine & Masking Unit Rules', () => {
@@ -155,7 +155,19 @@ describe('KYC Pure Engine & Masking Unit Rules', () => {
       ],
     });
     expect(inc.overallStatus).toBe('INCOMPLETE');
-    expect(inc.completionPercentage).toBe(33);
+    expect(inc.completionPercentage).toBe(50);
+    expect(inc.pendingDocuments).toEqual(['PAN_CARD']);
+
+    const verified = evaluateCustomerKycStatus({
+      identityMode: 'AADHAAR_AND_PAN',
+      categories,
+      currentDocuments: [
+        { documentType: 'AADHAAR_FRONT', verificationStatus: 'APPROVED', uploadStatus: 'SUBMITTED' },
+        { documentType: 'PAN_CARD', verificationStatus: 'APPROVED', uploadStatus: 'SUBMITTED' },
+      ],
+    });
+    expect(verified.overallStatus).toBe('VERIFIED');
+    expect(verified.completionPercentage).toBe(100);
 
     // Alternative ID mode: Passport + PAN approved -> VERIFIED without Aadhaar
     const altVerified = evaluateCustomerKycStatus({

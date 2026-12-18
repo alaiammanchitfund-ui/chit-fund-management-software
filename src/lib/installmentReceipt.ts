@@ -1,0 +1,69 @@
+import { api } from './api';
+import type { HistoryRow, ReceiptPdfPayload } from './pdfGenerator';
+
+interface ReceiptDetailPayload {
+  history?: HistoryRow[];
+  receipt: {
+    receipt_number: string;
+    payment_status: string;
+    customer_name: string;
+    customer_code: string;
+    customer_mobile: string;
+    membership_code?: string | null;
+    group_code?: string | null;
+    group_name: string;
+    chit_category: 'FIXED' | 'BID';
+    month_number: number;
+    issued_date: string;
+    amount_paise: number;
+    remaining_months: number;
+    payment_method: string;
+    transaction_ref: string | null;
+  };
+  company: {
+    company_name: string;
+    address: string;
+    phone: string;
+    email: string;
+    receipt_footer_note: string;
+  };
+}
+
+export async function getInstallmentReceipt(receiptId: number, info: {
+  memberNumber?: string | null; groupCode?: string | null;
+}): Promise<ReceiptPdfPayload> {
+  const d = await api.get<ReceiptDetailPayload>(`/api/payments/receipts/${receiptId}`);
+  return receiptPayload(d, info);
+}
+
+export async function getMonthlyBill(category: 'FIXED' | 'BID', dueId: number) {
+  return receiptPayload(await api.get<ReceiptDetailPayload>('/api/payments/bills/' + category + '/' + dueId), {});
+}
+
+export function receiptPayload(d: ReceiptDetailPayload, info: {
+  memberNumber?: string | null; groupCode?: string | null;
+} = {}): ReceiptPdfPayload {
+  return {
+    history: d.history ?? [],
+    status: d.receipt.payment_status,
+    receiptNumber: d.receipt.receipt_number,
+    companyName: d.company.company_name,
+    companyAddress: d.company.address,
+    companyPhone: d.company.phone,
+    companyEmail: d.company.email,
+    customerName: d.receipt.customer_name,
+    customerCode: d.receipt.customer_code,
+    customerMobile: d.receipt.customer_mobile,
+    memberNumber: d.receipt.membership_code || info.memberNumber,
+    groupName: d.receipt.group_name,
+    groupCode: d.receipt.group_code || info.groupCode,
+    chitCategory: d.receipt.chit_category,
+    monthNumber: d.receipt.month_number,
+    issuedDate: d.receipt.issued_date,
+    amountPaise: d.receipt.amount_paise,
+    remainingMonths: d.receipt.remaining_months,
+    paymentMethod: d.receipt.payment_method,
+    transactionRef: d.receipt.transaction_ref,
+    footerNote: d.receipt.payment_status === 'UNPAID' ? 'Monthly bill. Please retain your receipt after payment.' : d.company.receipt_footer_note,
+  };
+}
